@@ -212,7 +212,7 @@ test("flattens labels onto their layers, including instanced cells", { skip }, a
     // onto a layer that exists only because of them.
     const pinLayer = findLayer(result, 5, 2);
     assert.ok(pinLayer, "expected a layer entry for the label-only texttype 5/2");
-    assert.strictEqual(pinLayer.outlineVertices.length, 0);
+    assert.strictEqual(pinLayer.vertices.length, 0);
     const pinLabels = decodeLabels(pinLayer);
     assert.strictEqual(pinLabels.length, PLACEMENTS);
     assert.ok(pinLabels.every((l) => l.text === "PIN"));

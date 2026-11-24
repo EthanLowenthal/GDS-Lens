@@ -92,7 +92,7 @@ function(gds_lens_edit_source text anchor replacement out_var)
     string(FIND "${text}" "${anchor}" first)
     string(FIND "${text}" "${anchor}" last REVERSE)
     if(first EQUAL -1 OR NOT first EQUAL last)
-        message(FATAL_ERROR "gdstk's library.cpp changed: the property-reading edit no longer applies. "
+        message(FATAL_ERROR "gdstk's library.cpp changed: an edit no longer applies. "
                             "Anchor:\n${anchor}")
     endif()
     string(REPLACE "${anchor}" "${replacement}" text "${text}")
@@ -145,6 +145,132 @@ gds_lens_edit_source("${gdstk_library_text}"
                 }
 ]=]
     gdstk_library_text)
+# The readers also hand each polygon to the shape store as they read it,
+# rather than adding it to its cell (see layout_reader.hpp for why). They
+# reach the store through layout_reader::g_active_sink, which only
+# layout_reader::read_layout sets: with it unset, the readers behave exactly as
+# upstream's. As above, each anchor must match exactly (the OASIS one, once per
+# shape record), so an update that moves the code fails the configure.
+function(gds_lens_edit_source_n text anchor replacement count out_var)
+    string(LENGTH "${anchor}" anchor_length)
+    set(rest "${text}")
+    set(found 0)
+    while(TRUE)
+        string(FIND "${rest}" "${anchor}" at)
+        if(at EQUAL -1)
+            break()
+        endif()
+        math(EXPR found "${found} + 1")
+        math(EXPR next "${at} + ${anchor_length}")
+        string(SUBSTRING "${rest}" ${next} -1 rest)
+    endwhile()
+    if(NOT found EQUAL count)
+        message(FATAL_ERROR "gdstk's library.cpp changed: the shape-store edit no longer applies "
+                            "(expected ${count} matches, found ${found}). Anchor:\n${anchor}")
+    endif()
+    string(REPLACE "${anchor}" "${replacement}" text "${text}")
+    set(${out_var} "${text}" PARENT_SCOPE)
+endfunction()
+
+gds_lens_edit_source("${gdstk_library_text}"
+[=[#include <gdstk/vec.hpp>
+]=]
+[=[#include <gdstk/vec.hpp>
+
+#include "layout_reader.hpp"
+]=]
+    gdstk_library_text)
+# GDSII: the database unit, the scratch polygon at BOUNDARY/BOX, and at ENDEL
+# the polygon stored, kept as a Polygon (it has properties), or dropped (a
+# split parse's layer filter).
+gds_lens_edit_source("${gdstk_library_text}"
+[=[                library.precision = db_in_meters;
+]=]
+[=[                library.precision = db_in_meters;
+                if (::layout_reader::g_active_sink) ::layout_reader::g_active_sink->set_factor(factor);
+]=]
+    gdstk_library_text)
+gds_lens_edit_source("${gdstk_library_text}"
+[=[                polygon = (Polygon*)allocate_clear(sizeof(Polygon));
+                if (cell) cell->polygon_array.append(polygon);
+]=]
+[=[                if (::layout_reader::g_active_sink) {
+                    polygon = ::layout_reader::g_active_sink->begin(cell);
+                    break;
+                }
+                polygon = (Polygon*)allocate_clear(sizeof(Polygon));
+                if (cell) cell->polygon_array.append(polygon);
+]=]
+    gdstk_library_text)
+gds_lens_edit_source("${gdstk_library_text}"
+[=[                    if (pa[0] == pa[pa.count - 1]) pa.count--;
+]=]
+[=[                    if (pa[0] == pa[pa.count - 1]) pa.count--;
+                    if (::layout_reader::g_active_sink) {
+                        ::layout_reader::ShapeSink* sink = ::layout_reader::g_active_sink;
+                        if (shape_tags && !shape_tags->has_value(polygon->tag)) {
+                            sink->discard();
+                        } else if (polygon->properties) {
+                            sink->promote();
+                        } else {
+                            sink->flush();
+                        }
+                        polygon = NULL;
+                        path = NULL;
+                        reference = NULL;
+                        label = NULL;
+                        break;
+                    }
+]=]
+    gdstk_library_text)
+# OASIS: the database unit; at the top of the record loop, a shape read by the
+# previous record is stored once it is clear no PROPERTY record follows it, or
+# kept as a Polygon for the properties to attach to; and the scratch polygon
+# at each of the five shape records.
+gds_lens_edit_source("${gdstk_library_text}"
+[=[    if (tolerance <= 0) {
+        tolerance = library.precision / library.unit;
+    }
+
+    uint64_t offset_table_flag]=]
+[=[    if (tolerance <= 0) {
+        tolerance = library.precision / library.unit;
+    }
+    if (::layout_reader::g_active_sink) ::layout_reader::g_active_sink->set_factor(factor);
+
+    uint64_t offset_table_flag]=]
+    gdstk_library_text)
+gds_lens_edit_source("${gdstk_library_text}"
+[=[        switch (record) {
+            case OasisRecord::PAD:
+]=]
+[=[        if (::layout_reader::g_active_sink && ::layout_reader::g_active_sink->pending()) {
+            if (record == OasisRecord::PROPERTY || record == OasisRecord::LAST_PROPERTY) {
+                next_property = &::layout_reader::g_active_sink->promote()->properties;
+            } else if (record != OasisRecord::PAD && record != OasisRecord::CBLOCK) {
+                ::layout_reader::g_active_sink->flush();
+            }
+        }
+        switch (record) {
+            case OasisRecord::PAD:
+]=]
+    gdstk_library_text)
+gds_lens_edit_source_n("${gdstk_library_text}"
+[=[                Polygon* polygon = (Polygon*)allocate_clear(sizeof(Polygon));
+                cell->polygon_array.append(polygon);
+                next_property = &polygon->properties;
+]=]
+[=[                Polygon* polygon;
+                if (::layout_reader::g_active_sink) {
+                    polygon = ::layout_reader::g_active_sink->begin(cell);
+                } else {
+                    polygon = (Polygon*)allocate_clear(sizeof(Polygon));
+                    cell->polygon_array.append(polygon);
+                }
+                next_property = &polygon->properties;
+]=]
+    5 gdstk_library_text)
+
 # Written through a temporary so an unchanged edit keeps its timestamp and a
 # re-configure does not recompile it.
 set(GDSTK_LIBRARY_EDITED "${CMAKE_CURRENT_BINARY_DIR}/gdstk_library.cpp")
@@ -173,10 +299,13 @@ set(QHULL_SOURCES
     "${QHULL_DIR}/src/libqhull_r/userprintf_r.c"
     "${QHULL_DIR}/src/libqhull_r/userprintf_rbox_r.c")
 
-add_executable(gdstk_wasm renderer.cpp lyp_util.cpp stroke_font.cpp kfactory_ports.cpp inspect.cpp property_json.cpp
+add_executable(gdstk_wasm renderer.cpp layout_reader.cpp lyp_util.cpp stroke_font.cpp kfactory_ports.cpp inspect.cpp property_json.cpp
     ${GDSTK_SOURCES} ${QHULL_SOURCES})
 
 target_include_directories(gdstk_wasm PRIVATE
+    # For gdstk_library.cpp, which is compiled from the build tree and
+    # includes layout_reader.hpp.
+    "${CMAKE_CURRENT_SOURCE_DIR}"
     "${GDSTK_DIR}/include"
     "${GDSTK_DIR}/external"
     "${QHULL_DIR}/src"

@@ -45,8 +45,8 @@ function summarize(result) {
     const layerSummary = (layer) => ({
         layer: layer.layer,
         polygons: layer.polygonCount,
-        outlineVertices: layer.outlineVertices.length,
-        fillVertices: layer.fillVertices.length,
+        outlineVertices: layer.outlineVertexCount,
+        fillIndices: layer.fillIndices.length,
     });
     const byLayer = (a, b) => a.layer - b.layer;
     return {

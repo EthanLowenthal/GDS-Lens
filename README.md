@@ -232,8 +232,8 @@ means in a framework.
 
 ### Limits
 
-The parser and renderer run in a 32-bit WebAssembly address space, so a layout
-has to fit — file plus geometry — inside it. See
+The parser and renderer run in a 32-bit WebAssembly address space, so the
+geometry built from a layout has to fit inside it. See
 [Limits](docs/embedding.md#limits) for the numbers and
 [Compressed layouts](docs/embedding.md#compressed-layouts) for what that means
 for gzipped files.

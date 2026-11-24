@@ -4978,10 +4978,11 @@ export function createViewer(mountTarget) {
     // functions now, so the transport (VS Code's RPC, a page calling them
     // directly, a test) is the host's business rather than this file's.
 
-    // What a compressed layout is allowed to expand to. The parse has to fit the
-    // expanded file *and* the geometry built from it into one 32-bit address space
-    // (see "Limits" in README.md), so a cap well inside 4 GB fails a hopeless load
-    // at the cheap step instead of after a minute of parsing.
+    // What a compressed layout is allowed to expand to. The geometry built from
+    // a file this size fits the engine's 32-bit heap, but the arrays it hands
+    // back and the GPU buffers they become take several gigabytes more (see
+    // "Limits" in docs/embedding.md), so a cap here fails a hopeless load at the
+    // cheap step instead of after a minute of parsing.
     const MAX_LAYOUT_BYTES = 2 * 1024 * 1024 * 1024;
 
     // Bytes arrive in whichever shape the caller happened to have. Normalized here

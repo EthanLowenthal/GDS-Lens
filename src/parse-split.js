@@ -143,28 +143,22 @@ function scanGdsTags(bytes) {
 }
 
 // Peak memory, not core count, is what bounds how many shards a layout can be
-// split into. Every shard holds its own copy of the file and its own parse's
-// working set, and that working set does not shrink in proportion to the tags
-// the shard keeps: gdstk's reader builds each polygon in full and frees it
-// again if its tag is outside the filter, so the heap still grows to hold
-// roughly the whole design once. Measured on a very large layout, one shard
-// of eight peaked around 2 GB against 5 GB for the unsplit parse -- a bit
-// over four times the file, however few layers it was asked for.
+// split into. Every shard holds its own copy of the file. The geometry is not
+// duplicated: the engine's reader drops a shape outside a shard's layers as
+// it reads it, into one reused scratch polygon (see layout_reader.hpp), so a
+// shard's heap follows its share of the design rather than the whole of it --
+// measured at 12 MB for one layer of twelve against 104 MB for all twelve.
+// What the shards build between them is about what one parse builds: the
+// engine's working set plus the typed arrays handed back, together about three
+// times the file for a layout of small shapes. So N shards cost about N + 3
+// files.
 //
-// The same duplicated work is why the speedup falls away on the largest files
-// rather than holding. A mid-size layout splits eight ways and parses 3.7x
-// faster; a very large one manages 1.3x across two shards and 1.5x across six,
-// because every shard walks every record and N of those walks at once saturate
-// memory bandwidth long before they saturate the cores. Paying two or three
-// extra gigabytes for the last of that is a bad trade in a browser tab, which
-// is what the budget below is set to avoid: it runs out at a few hundred
-// megabytes, and past that a layout parses in one Worker as it always has.
-//
-// Both limits have the same fix, which is to teach gdstk's reader to skip a
-// filtered shape at its LAYER/DATATYPE record rather than after building it.
-// That would cut the per-shard footprint and the per-shard parse together, at
-// which point this can be loosened a long way.
-const SHARD_PEAK_FACTOR = 4;
+// The speedup still falls away on the largest files rather than holding,
+// because every shard walks every record of the file, and N of those walks at
+// once saturate memory bandwidth long before they saturate the cores. Paying
+// gigabytes for the last of that is a bad trade in a browser tab, which is what
+// the budget below is set to avoid.
+const GEOMETRY_PEAK_FACTOR = 3;
 const TOTAL_MEMORY_BUDGET = 2 * 1024 * 1024 * 1024;
 
 // Below this there is nothing to win: the fixed cost of starting a Worker and
@@ -183,7 +177,7 @@ function coreBudget() {
 // How many shards to split a layout of this size into.
 function shardCount(byteLength, cores = coreBudget()) {
     if (!(byteLength >= MIN_SPLIT_BYTES)) return 1;
-    const affordable = Math.floor(TOTAL_MEMORY_BUDGET / (SHARD_PEAK_FACTOR * byteLength));
+    const affordable = Math.floor(TOTAL_MEMORY_BUDGET / byteLength - GEOMETRY_PEAK_FACTOR);
     return Math.max(1, Math.min(cores, affordable));
 }
 

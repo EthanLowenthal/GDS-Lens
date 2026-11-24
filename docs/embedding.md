@@ -539,24 +539,34 @@ else console.error(result.reason);   // "too-large" | "corrupt"
 ## Limits
 
 Parsing, flattening, and triangulating all happen inside a 32-bit WebAssembly
-module, so everything has to fit in one 4 GB address space. Two cases bound
-what fits:
+module, so what the engine builds from a layout has to fit in one 4 GB address
+space. The file itself is staged outside it. Shapes are kept as integer
+database units, 8 bytes a point, from the moment they are read, so the engine
+never holds the file's shapes as library objects. Three cases bound what fits:
 
 - **Distinct geometry is the expensive case**. Every polygon outside an
-  instanced cell is stored and triangulated, so the limit follows vertex count:
-  about 10 million flat rectangles, or 2.3 million flat 40-vertex curves.
+  instanced cell is stored and triangulated, so the cost follows vertex count.
+  At the parse's peak a flat rectangle costs about 56 bytes when the design is
+  spread over several layers, and about 110 bytes when one layer holds nearly
+  all of it, since a layer is triangulated in one piece. A flat 40-vertex curve
+  costs about 540 bytes. 20 million flat rectangles on 12 layers peak at 1.1 GB.
 - **Instanced cells are cheap**. A cell is instanced when its flattened copies
   would add more than 250,000 points, so a cell placed many times costs a
   transform per placement rather than a copy. 100 cells of 40 rectangles load
   at 20 million placements, which is 820 million polygons once flattened.
+- **Files are capped at 2 GB**, after any gzip is expanded. That is about 33
+  million flat rectangles, which the engine can hold. At that size the larger
+  cost is outside it: the typed arrays the engine hands back, about 116 bytes a
+  rectangle, and the GPU buffers they are uploaded to. A load that large needs
+  several gigabytes of memory on the machine.
 
-Past that the module aborts, and the viewer turns the error into an explanation
-rather than an engine string.
+Past the engine's limit the module aborts, and the viewer turns the error into
+an explanation rather than an engine string.
 
 [Selecting a shape](#selecting-a-shape) runs in Workers of its own, each with
-its own 4 GB, so it does not lower these limits. Reading the file for it needs
-less memory than the parse does, and is released once read. What the Worker
-that answers clicks holds follows the file rather than the flattened design:
-about 650 MB for the 10 million flat rectangles, 950 MB for the 2.3 million
-curves, and 1.4 GB for the 20 million placements, which it keeps as placement
-records rather than copies.
+its own 4 GB, so it does not lower these limits. Reading the file for it peaks
+at about 100 bytes a flat rectangle, 1.9 GB for 20 million, and is released
+once read. What the Worker that answers clicks holds follows the file rather
+than the flattened design: about 650 MB for 10 million flat rectangles, 950 MB
+for 2.3 million 40-vertex curves, and 1.4 GB for the 20 million placements,
+which it keeps as placement records rather than copies.

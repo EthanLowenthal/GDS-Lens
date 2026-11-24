@@ -37,6 +37,7 @@
 
 #include <gdstk/gdstk.hpp>
 
+#include "layout_reader.hpp"
 #include "property_json.hpp"
 
 namespace inspect {
@@ -191,7 +192,9 @@ class Index {
     // Converts every cell reachable from the drawn top cells (all of them, or
     // only `root_name` when it names a cell) and frees the library's geometry
     // as it goes. The caller still owns `lib` and frees what is left of it.
-    void build(gdstk::Library& lib, const std::string& root_name);
+    // `shapes`, when given, holds the polygons the reader kept out of `lib`
+    // (see layout_reader.hpp); each cell's are consumed as it is converted.
+    void build(gdstk::Library& lib, const std::string& root_name, layout_reader::ShapeStore* shapes = nullptr);
 
     // The shapes on the given layers within `tolerance` of (x, y), all in world
     // µm. `ranks` maps each tag to its position in the draw order; shapes on a
@@ -291,6 +294,10 @@ class Index {
     uint32_t node_for(gdstk::Cell* cell, std::vector<gdstk::Cell*>& pending);
     void convert(gdstk::Cell* cell, uint32_t index, std::vector<gdstk::Cell*>& pending);
     void append_polygon(Node& node, const gdstk::Polygon* poly, double dx, double dy, uint32_t properties);
+    // A stored polygon: n points as int32 database units, moved by (dx, dy)
+    // of the same.
+    void append_stored(Node& node, const uint32_t* words, uint32_t n, int64_t dx, int64_t dy, gdstk::Tag tag);
+    layout_reader::ShapeStore* shapes_ = nullptr;
     void append_label(Node& node, const gdstk::Label* label, double dx, double dy, uint32_t properties);
     // The id stored for item `index` in one of the (index, id) pair lists.
     static uint32_t find_properties(const std::vector<uint32_t>& pairs, size_t index);

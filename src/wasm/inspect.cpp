@@ -133,6 +133,23 @@ void Index::append_polygon(Node& node, const Polygon* poly, double dx, double dy
     tag_index_.push_back(tag_slot(poly->tag));
 }
 
+void Index::append_stored(Node& node, const uint32_t* words, uint32_t n, int64_t dx, int64_t dy, Tag tag) {
+    if (n == 0) return;
+    starts_.push_back((uint32_t)node.vertices);
+    for (uint32_t k = 0; k < n; k++) {
+        const int64_t qx = (int64_t)layout_reader::word_int(words[2 * k]) + dx;
+        const int64_t qy = (int64_t)layout_reader::word_int(words[2 * k + 1]) + dy;
+        const int32_t ix = (int32_t)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, qx));
+        const int32_t iy = (int32_t)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, qy));
+        xy_.push_back(ix);
+        xy_.push_back(iy);
+        node.own.add(ix * grid_, iy * grid_);
+    }
+    node.vertices += n;
+    node.polygons++;
+    tag_index_.push_back(tag_slot(tag));
+}
+
 // Quantized like a polygon's vertices. The text is kept byte for byte, as the
 // renderer draws it.
 void Index::append_label(Node& node, const Label* label, double dx, double dy, uint32_t properties) {
@@ -198,6 +215,32 @@ void Index::convert(Cell* cell, uint32_t index, std::vector<Cell*>& pending) {
         poly->clear();
         free_allocation(poly);
     };
+
+    // The polygons the reader stored rather than left in the Library (see
+    // layout_reader.hpp), already in database units. A repeated one is
+    // stored once; its other copies are its points moved by each offset.
+    if (shapes_) {
+        if (layout_reader::CellShapes* stored = shapes_->find(cell)) {
+            for (const layout_reader::LayerShapes& layer : stored->layers) {
+                for (const layout_reader::PolyBlock& b : layer.list.blocks) {
+                    for (uint32_t k = 0; k < b.count; k++) {
+                        append_stored(node, b.xy + 2 * b.begin(k), b.points(k), 0, 0, layer.tag);
+                    }
+                }
+                for (const layout_reader::RepEntry& r : layer.reps) {
+                    const layout_reader::PolyBlock& b = layer.list.blocks[r.block];
+                    Array<Vec2> offsets = {};
+                    r.repetition.get_offsets(offsets);
+                    for (uint64_t c = 1; c < offsets.count; c++) {
+                        append_stored(node, b.xy + 2 * b.begin(r.index), b.points(r.index),
+                                      std::llround(offsets[c].x / grid_), std::llround(offsets[c].y / grid_), layer.tag);
+                    }
+                    offsets.clear();
+                }
+            }
+            shapes_->cells.erase(cell);
+        }
+    }
 
     for (uint64_t i = 0; i < cell->polygon_array.count; i++) {
         Polygon* poly = cell->polygon_array[i];
@@ -282,8 +325,9 @@ void Index::convert(Cell* cell, uint32_t index, std::vector<Cell*>& pending) {
     nodes_[index] = std::move(node);
 }
 
-void Index::build(Library& lib, const std::string& root_name) {
+void Index::build(Library& lib, const std::string& root_name, layout_reader::ShapeStore* shapes) {
     if (lib.unit > 0.0 && lib.precision > 0.0) grid_ = lib.precision / lib.unit;
+    shapes_ = shapes;
 
     std::vector<Cell*> roots = gds_common::default_roots(lib);
     Cell* chosen = root_name.empty() ? nullptr : lib.get_cell(root_name.c_str());
@@ -315,6 +359,14 @@ void Index::build(Library& lib, const std::string& root_name) {
                 chars += (label->text ? std::strlen(label->text) : 0) * copies;
             }
             references += cell->reference_array.count;
+            if (shapes) {
+                if (const layout_reader::CellShapes* stored = shapes->find(cell)) {
+                    for (const layout_reader::LayerShapes& layer : stored->layers) {
+                        points += layer.expanded_points();
+                        polygons += layer.expanded_polygons();
+                    }
+                }
+            }
         }
         xy_.reserve(2 * points);
         starts_.reserve(polygons);
@@ -331,6 +383,7 @@ void Index::build(Library& lib, const std::string& root_name) {
 
     std::vector<uint8_t> state(nodes_.size(), 0);
     for (uint32_t i = 0; i < nodes_.size(); i++) subtree_box(i, state);
+    shapes_ = nullptr;
 }
 
 const Index::Box& Index::subtree_box(uint32_t index, std::vector<uint8_t>& state) {

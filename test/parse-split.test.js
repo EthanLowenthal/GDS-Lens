@@ -163,9 +163,9 @@ function parseShard(Module, bytes, options) {
 
 const layerSummary = (layer) => ({
     tag: packTag(layer.layer, layer.datatype),
-    outlineVertices: [...layer.outlineVertices],
-    outlineRanges: [...layer.outlineRanges],
-    fillVertices: [...layer.fillVertices],
+    vertices: [...layer.vertices],
+    outlineIndices: [...layer.outlineIndices],
+    fillIndices: [...layer.fillIndices],
 });
 const byTag = (a, b) => a.tag - b.tag;
 
@@ -323,12 +323,18 @@ function polygonsByTag(layers, groups) {
             const key = `${entry.layer}/${entry.datatype}`;
             if (!byLayer.has(key)) byLayer.set(key, []);
             const into = byLayer.get(key);
-            const vertices = entry.outlineVertices;
-            const ranges = entry.outlineRanges;
-            for (let i = 0; i < ranges.length; i += 2) {
-                const first = ranges[i];
-                const count = ranges[i + 1];
-                into.push([...vertices.subarray(first * 2, (first + count) * 2)].join(","));
+            // Each polygon's edges are consecutive pairs ending in the one
+            // that closes back to its first point.
+            const vertices = entry.vertices;
+            const edges = entry.outlineIndices;
+            let first = -1;
+            for (let i = 0; i < edges.length; i += 2) {
+                if (first < 0) first = edges[i];
+                if (edges[i + 1] === first) {
+                    const last = edges[i];
+                    into.push([...vertices.subarray(first * 2, (last + 1) * 2)].join(","));
+                    first = -1;
+                }
             }
         }
     };
@@ -381,7 +387,7 @@ test("striping a layer across shards partitions it exactly", { skip }, async () 
     const entriesOn = (result) => result.layers.concat(...result.instanceGroups.map((g) => g.layers))
         .filter((entry) => entry.layer === 1 && entry.datatype === 0);
     const polygonsOn = (result) =>
-        entriesOn(result).reduce((n, entry) => n + entry.outlineRanges.length / 2, 0);
+        entriesOn(result).reduce((n, entry) => n + entry.polygonCount, 0);
     assert.ok(entriesOn(merged).length > entriesOn(whole).length, "the layer should arrive striped");
     assert.strictEqual(polygonsOn(merged), polygonsOn(whole));
     assert.deepStrictEqual(merged.bbox, whole.bbox);
