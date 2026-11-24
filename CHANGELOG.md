@@ -9,6 +9,34 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Changed
+
+- Layouts load in far less memory, so much larger ones open. The engine now
+  stores each shape as integer database units as it reads it, instead of
+  keeping every shape as a library object and then flattening a second copy of
+  it. A flat rectangle costs about 56 bytes at the parse's peak, down from
+  about 430, and about 110 when one layer holds everything, down from about
+  760. 20 million flat rectangles load at a 1.1 GB peak, where about 10
+  million was the most that fit before. 40-vertex curves cost about 540
+  bytes, down from about 2,100. Loads are faster too.
+- Selecting a shape reads the file the same way: its index is built at about
+  100 bytes a flat rectangle, down from about 260.
+- The geometry the engine hands back is smaller, and goes to the GPU as it
+  is. Fill triangles are indices into the outline's points rather than copies
+  of them, the outline's edge list is built in the parse Worker rather than on
+  the main thread, and the arrays are uploaded straight from the Worker's
+  result without being copied into the main thread's WebAssembly heap.
+- A split parse is allowed more Workers on large files. A Worker reading only
+  some layers now drops the other shapes as it reads them, so its memory
+  follows its share of the design rather than the whole of it.
+
+### Fixed
+
+- A curve whose outline has collinear or repeated points no longer has its
+  fill cut into pieces it did not need. The check for a complete
+  triangulation compares the triangles' area with the polygon's, rather than
+  expecting exactly n - 2 triangles.
+
 ## [1.7.2] - 2026-11-04
 
 ### Changed

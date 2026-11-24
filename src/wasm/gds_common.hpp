@@ -10,9 +10,10 @@
 
 namespace gds_common {
 
-// The two layout formats the viewer reads. Both go through gdstk and land in
-// the same Library type, so everything downstream of read_layout() is
-// format-agnostic; the format is only kept around to word error messages.
+// The two layout formats the viewer reads. Both go through gdstk's readers
+// (see layout_reader.hpp) and land in the same Library type, so everything
+// downstream is format-agnostic; the format is only kept around to word error
+// messages.
 enum class FileFormat { Gds, Oasis };
 
 inline const char* format_name(FileFormat format) {
@@ -68,8 +69,10 @@ inline FileFormat detect_format(const char* path) {
     return FileFormat::Gds;
 }
 
-// Drops every polygon whose tag isn't in shape_tags, for the OASIS path --
-// read_oas has no filter argument of its own, unlike read_gds. Labels are left
+// Drops every polygon whose tag isn't in shape_tags from the Library, for the
+// OASIS path: the shapes the reader stores are filtered as they are read, but
+// the ones it leaves in the Library (those with properties, and paths) are
+// filtered here, as gdstk's read_oas has no filter of its own. Labels are left
 // alone either way: the filter selects *geometry*, and which worker keeps the
 // labels is decided above this (see parseGdsToLayers).
 inline void filter_shape_tags(gdstk::Library& lib, const gdstk::Set<gdstk::Tag>& shape_tags) {
@@ -101,28 +104,6 @@ inline void filter_shape_tags(gdstk::Library& lib, const gdstk::Set<gdstk::Tag>&
         }
         paths.count = kept;
     }
-}
-
-// Reads a GDSII or OASIS file into a Library, picking the reader by content.
-// unit/tolerance mean the same thing for both readers; the detected format is
-// reported through format_out so callers can word errors accordingly.
-//
-// shape_tags, when non-NULL, keeps only geometry on those layer/datatype pairs
-// -- the split one parse worker reads for (see parseGdsToLayers). read_gds
-// takes it directly; read_oas has no equivalent, so OASIS is filtered after
-// the fact. Either way the *records* are all still read, so this saves
-// retained memory rather than parse time.
-inline gdstk::Library read_layout(const char* path, double unit, double tolerance,
-                                  FileFormat* format_out, gdstk::ErrorCode* error_code,
-                                  const gdstk::Set<gdstk::Tag>* shape_tags = NULL) {
-    FileFormat format = detect_format(path);
-    if (format_out) *format_out = format;
-    if (format == FileFormat::Oasis) {
-        gdstk::Library lib = gdstk::read_oas(path, unit, tolerance, error_code);
-        if (shape_tags) filter_shape_tags(lib, *shape_tags);
-        return lib;
-    }
-    return gdstk::read_gds(path, unit, tolerance, shape_tags, error_code);
 }
 
 // Errors strictly below ChecksumError are warnings: gdstk still produced a

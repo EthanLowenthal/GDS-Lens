@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -62,6 +63,7 @@ struct nth<1, gdstk::Vec2> {
 #include "inspect.hpp"
 #include "property_json.hpp"
 #include "kfactory_ports.hpp"
+#include "layout_reader.hpp"
 #include "lyp_util.hpp"
 #include "shaders.hpp"
 #include "stroke_font.hpp"
@@ -95,24 +97,13 @@ using namespace gdstk;
 
 namespace {
 
-struct PolygonRange {
-    GLint first;
-    GLsizei count;
-    // World-space bounding box, used to skip glDrawArrays calls for polygons
-    // outside the current viewport (see is_range_visible/draw_frame) --
-    // large designs can have millions of off-screen polygons while zoomed
-    // in, and issuing a draw call per polygon regardless is the dominant
-    // per-frame cost at that point.
-    float min_x, max_x, min_y, max_y;
-};
-
 // One reused cell's geometry, uploaded once and drawn instance_count times
 // via glDraw*Instanced with a per-instance 2x3 affine (see a_iCol0/a_iCol1/
 // a_iTranslate in kVertexShaderSrc) -- built from an instance group produced
 // by collect_instanced() so that a cell placed 100,000 times (whether as one
 // AREF or 100,000 individual SREFs at different positions/rotations) costs
 // one unique shape's worth of triangulation/VBO memory instead of 100,000
-// copies of it. fill_vbo/outline_vbo/outline_ebo hold the *unit* shape (the
+// copies of it. outline_vbo (every point), outline_ebo and fill_ebo hold the *unit* shape (the
 // cell's geometry in its own local frame); instance_vbo holds 6 floats
 // (col0.xy, col1.xy, translate.xy) per instance, bound with
 // glVertexAttribDivisor so it advances once per instance.
@@ -125,8 +116,10 @@ struct InstancedBatch {
     // real chip has tens of thousands of batches.
     GLuint fill_vao = 0;
     GLuint outline_vao = 0;
-    GLuint fill_vbo = 0;
-    GLsizei fill_vertex_count = 0;
+    // Triangles as indices into outline_vbo, which holds the fill's points
+    // too (see build_layer_entry).
+    GLuint fill_ebo = 0;
+    GLsizei fill_index_count = 0;
     GLuint outline_vbo = 0;
     GLuint outline_ebo = 0;
     GLsizei outline_index_count = 0;
@@ -187,7 +180,8 @@ struct LayerBuffer {
     GLuint fill_vao = 0;
     GLuint outline_vao = 0;
     GLuint outline_vbo = 0;
-    GLuint fill_vbo = 0;
+    // Triangles as indices into outline_vbo (see InstancedBatch).
+    GLuint fill_ebo = 0;
     // Index buffer over outline_vbo, holding every polygon's boundary as
     // explicit GL_LINES edge pairs (see upload_geometry) -- lets draw_frame
     // draw every outline polygon on the layer in a single glDrawElements call
@@ -199,10 +193,8 @@ struct LayerBuffer {
     // each one twice, once per edge it belongs to) -- what the pick pass draws
     // as GL_POINTS to find a vertex to snap the ruler to.
     GLsizei outline_vertex_count = 0;
-    // Total vertex count in fill_vbo -- triangle lists have no loop-closing
-    // constraint, so the whole buffer can be drawn in one glDrawArrays call
-    // with no indices needed.
-    GLsizei fill_vertex_count = 0;
+    // Indices in fill_ebo: the whole layer's fill is one glDrawElements.
+    GLsizei fill_index_count = 0;
     // Repeated references on this layer -- see InstancedBatch.
     std::vector<InstancedBatch> instanced_batches;
     // This layer's labels, in world space (see TextLabel). Drawn only while
@@ -1355,22 +1347,6 @@ void triangulate(const Array<Vec2>& pts, std::vector<uint32_t>& out_indices) {
     polygon.ring.n = (std::size_t)n;
     earcut(polygon);
     out_indices.insert(out_indices.end(), earcut.indices.begin(), earcut.indices.end());
-}
-
-// Computes a PolygonRange's world-space bbox from the flat [x0,y0,x1,y1,...]
-// vertex buffer it indexes into (shared by both outline and fill ranges,
-// since fill vertices are a subset of the same polygon points).
-PolygonRange make_range(const std::vector<float>& verts, GLint first, GLsizei count) {
-    PolygonRange range{first, count, HUGE_VALF, -HUGE_VALF, HUGE_VALF, -HUGE_VALF};
-    for (GLsizei i = 0; i < count; i++) {
-        float x = verts[(size_t)(first + i) * 2];
-        float y = verts[(size_t)(first + i) * 2 + 1];
-        range.min_x = std::min(range.min_x, x);
-        range.max_x = std::max(range.max_x, x);
-        range.min_y = std::min(range.min_y, y);
-        range.max_y = std::max(range.max_y, y);
-    }
-    return range;
 }
 
 // Named for what it requires of the caller: the markup must be ours. Every
@@ -2601,9 +2577,9 @@ std::array<float, 4> slot_color(const LayerBuffer& layer, const std::array<float
 
 // True when a layer entry has anything at all to rasterize.
 bool layer_has_geometry(const LayerBuffer& layer) {
-    if (layer.fill_vbo != 0 || layer.outline_ebo != 0) return true;
+    if (layer.fill_ebo != 0 || layer.outline_ebo != 0) return true;
     for (const InstancedBatch& batch : layer.instanced_batches) {
-        if (batch.fill_vbo || batch.outline_ebo) return true;
+        if (batch.fill_ebo || batch.outline_ebo) return true;
     }
     return false;
 }
@@ -2629,7 +2605,7 @@ bool layer_has_geometry(const LayerBuffer& layer) {
 void draw_layer_coverage(const LayerBuffer& layer) {
     if (layer.fill_vao) {
         glBindVertexArray(layer.fill_vao);
-        glDrawArrays(GL_TRIANGLES, 0, layer.fill_vertex_count);
+        glDrawElements(GL_TRIANGLES, layer.fill_index_count, GL_UNSIGNED_INT, 0);
     }
     if (layer.outline_vao && layer.outline_index_count) {
         glBindVertexArray(layer.outline_vao);
@@ -2638,7 +2614,7 @@ void draw_layer_coverage(const LayerBuffer& layer) {
     for (const InstancedBatch& batch : layer.instanced_batches) {
         if (batch.fill_vao) {
             glBindVertexArray(batch.fill_vao);
-            glDrawArraysInstanced(GL_TRIANGLES, 0, batch.fill_vertex_count, batch.instance_count);
+            glDrawElementsInstanced(GL_TRIANGLES, batch.fill_index_count, GL_UNSIGNED_INT, 0, batch.instance_count);
         }
         if (batch.outline_vao && batch.outline_index_count) {
             glBindVertexArray(batch.outline_vao);
@@ -3124,13 +3100,13 @@ void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_d
                 // loop-closing constraint, so the whole layer draws correctly
                 // in one shot -- no indices needed.
                 glBindVertexArray(layer.fill_vao);
-                glDrawArrays(GL_TRIANGLES, 0, layer.fill_vertex_count);
+                glDrawElements(GL_TRIANGLES, layer.fill_index_count, GL_UNSIGNED_INT, 0);
                 (*out_draw_calls)++;
             }
             for (const InstancedBatch& batch : layer.instanced_batches) {
                 if (!batch.fill_vao) continue;
                 glBindVertexArray(batch.fill_vao);
-                glDrawArraysInstanced(GL_TRIANGLES, 0, batch.fill_vertex_count, batch.instance_count);
+                glDrawElementsInstanced(GL_TRIANGLES, batch.fill_index_count, GL_UNSIGNED_INT, 0, batch.instance_count);
                 (*out_draw_calls)++;
             }
         }
@@ -3498,14 +3474,14 @@ void clear_layers_for_slot(int slot) {
         if (slot >= 0 && layer.source != slot) continue;
         if (layer.outline_vbo) delete_buffer_tracked(&layer.outline_vbo);
         if (layer.outline_ebo) delete_buffer_tracked(&layer.outline_ebo);
-        if (layer.fill_vbo) delete_buffer_tracked(&layer.fill_vbo);
+        if (layer.fill_ebo) delete_buffer_tracked(&layer.fill_ebo);
         // VAOs hold no storage of their own, so they are outside the byte
         // accounting -- but there is one per draw, so they are the most
         // numerous GL object here and leaking them would be the largest leak.
         if (layer.fill_vao) glDeleteVertexArrays(1, &layer.fill_vao);
         if (layer.outline_vao) glDeleteVertexArrays(1, &layer.outline_vao);
         for (InstancedBatch& batch : layer.instanced_batches) {
-            if (batch.fill_vbo) delete_buffer_tracked(&batch.fill_vbo);
+            if (batch.fill_ebo) delete_buffer_tracked(&batch.fill_ebo);
             if (batch.outline_vbo) delete_buffer_tracked(&batch.outline_vbo);
             if (batch.outline_ebo) delete_buffer_tracked(&batch.outline_ebo);
             if (batch.instance_vbo) delete_buffer_tracked(&batch.instance_vbo);
@@ -3642,12 +3618,6 @@ Affine2D reference_linear_transform(const Reference* ref) {
     return t;
 }
 
-void transform_points(Array<Vec2>& points, const Affine2D& t, bool with_translation) {
-    for (uint64_t i = 0; i < points.count; i++) {
-        points[i] = with_translation ? t.apply_point(points[i]) : t.apply_linear(points[i]);
-    }
-}
-
 // The full transform (linear part + origin translation) a reference applies
 // to its target cell's local coordinates. offset is the extra per-copy
 // displacement from the reference's repetition (see get_offsets); (0,0) for a
@@ -3707,11 +3677,210 @@ struct LabelSink {
     }
 };
 
+// One layer's flattened polygons, in world space (or, for an instanced cell's
+// unit shape, in that cell's own frame): float words in the same blocks the
+// shape store uses (see layout_reader.hpp), which is what lets a cell's own
+// geometry become flattened geometry in place.
+struct WorldLayer {
+    layout_reader::BlockList list;
+};
+// Keyed by gdstk Tag (layer + datatype), not layer number -- see LayerBuffer.
+using WorldLayers = std::unordered_map<uint64_t, WorldLayer>;
+
 struct InstanceGroupPolys {
-    // Keyed by gdstk Tag (layer + datatype), not layer number -- see LayerBuffer.
-    std::unordered_map<uint64_t, std::vector<Polygon*>> by_layer_unit;
+    WorldLayers by_layer_unit;
     std::vector<Affine2D> instances;
 };
+
+// The parse's shape store while parseGdsToLayers runs (see layout_reader.hpp):
+// every cell's own polygons, apart from the few with properties that stay in
+// the Library. Null outside a parse.
+layout_reader::ShapeStore* g_shapes = nullptr;
+
+// How many more times the flatten will read each cell's own geometry (see
+// compute_visit_counts). The read that brings a cell to zero is its last, so
+// it moves the cell's polygons into the flattened layers instead of copying
+// them, and frees whatever of the cell's geometry is left.
+std::unordered_map<const Cell*, double> g_visits_left;
+
+// One polygon's points, from `src` (n points, two words each) through `m`,
+// appended to `out` as float world coordinates. `src_int` says whether the
+// words are int32 database units (a cell's stored shape) or floats already.
+void append_transformed(layout_reader::BlockList& out, const uint32_t* src, uint32_t n, bool src_int,
+                        const Affine2D& m) {
+    uint32_t* dst = out.append(n);
+    for (uint32_t k = 0; k < n; k++) {
+        const double x = src_int ? (double)layout_reader::word_int(src[2 * k]) : layout_reader::word_float(src[2 * k]);
+        const double y =
+            src_int ? (double)layout_reader::word_int(src[2 * k + 1]) : layout_reader::word_float(src[2 * k + 1]);
+        dst[2 * k] = layout_reader::float_word((float)(m.a * x + m.b * y + m.tx));
+        dst[2 * k + 1] = layout_reader::float_word((float)(m.c * x + m.d * y + m.ty));
+    }
+}
+
+// A gdstk polygon (one with properties, or a path's outline) through `xf`,
+// once per copy its repetition makes.
+void append_gdstk_polygon(layout_reader::BlockList& out, const Polygon& poly, const Affine2D& xf) {
+    const uint64_t n = poly.point_array.count;
+    if (n == 0 || n > UINT32_MAX / 2) return;
+    Array<Vec2> offsets = {};
+    if (poly.repetition.type != RepetitionType::None) poly.repetition.get_offsets(offsets);
+    // gdstk's own apply_repetition skips the first offset, which is the
+    // polygon itself; this mirrors it.
+    const uint64_t copies = offsets.count > 0 ? offsets.count : 1;
+    for (uint64_t c = 0; c < copies; c++) {
+        Affine2D m = xf;
+        if (c > 0) {
+            const Vec2 d = xf.apply_linear(offsets[c]);
+            m.tx += d.x;
+            m.ty += d.y;
+        }
+        uint32_t* dst = out.append((uint32_t)n);
+        for (uint64_t k = 0; k < n; k++) {
+            const Vec2 w = m.apply_point(poly.point_array[k]);
+            dst[2 * k] = layout_reader::float_word((float)w.x);
+            dst[2 * k + 1] = layout_reader::float_word((float)w.y);
+        }
+    }
+    offsets.clear();
+}
+
+// A cell's own geometry under `xf`, into `out`: its stored polygons, the
+// polygons the Library kept for it, and its paths, each repetition expanded.
+// On the cell's last visit its stored blocks are converted to world floats in
+// place and moved over rather than copied, and everything else it held is
+// freed: a flat layout's top cell is visited once, so its geometry exists
+// once, never twice.
+void emit_own_geometry(Cell* cell, const Affine2D& xf, WorldLayers& out) {
+    bool last = false;
+    auto visits = g_visits_left.find(cell);
+    if (visits != g_visits_left.end()) {
+        visits->second -= 1.0;
+        last = visits->second < 0.5;
+    }
+
+    layout_reader::CellShapes* shapes = g_shapes ? g_shapes->find(cell) : nullptr;
+    if (shapes) {
+        const double f = g_shapes->factor;
+        Affine2D m = xf;  // database units -> world
+        m.a *= f;
+        m.b *= f;
+        m.c *= f;
+        m.d *= f;
+        std::vector<uint32_t> scratch;
+        for (layout_reader::LayerShapes& layer : shapes->layers) {
+            layout_reader::BlockList& dst = out[layer.tag].list;
+            const size_t base = dst.blocks.size();
+            if (last) {
+                for (layout_reader::PolyBlock& b : layer.list.blocks) {
+                    for (uint32_t k = 0; k < b.xy_used; k += 2) {
+                        const double x = layout_reader::word_int(b.xy[k]);
+                        const double y = layout_reader::word_int(b.xy[k + 1]);
+                        b.xy[k] = layout_reader::float_word((float)(m.a * x + m.b * y + m.tx));
+                        b.xy[k + 1] = layout_reader::float_word((float)(m.c * x + m.d * y + m.ty));
+                    }
+                    dst.adopt(std::move(b));
+                }
+            } else {
+                for (const layout_reader::PolyBlock& b : layer.list.blocks) {
+                    for (uint32_t k = 0; k < b.count; k++) {
+                        append_transformed(dst, b.xy + 2 * b.begin(k), b.points(k), true, m);
+                    }
+                }
+            }
+            // Repeated polygons: every copy after the first, which is already
+            // in place with the rest. A copy is its original moved by the
+            // offset. On the last visit the original has just become world
+            // floats in dst (the blocks keep their order), so the copy is that
+            // shifted; otherwise it is the stored original through m, shifted.
+            // Copied out first: appending can move dst's blocks.
+            for (layout_reader::RepEntry& r : layer.reps) {
+                const layout_reader::PolyBlock& src = last ? dst.blocks[base + r.block] : layer.list.blocks[r.block];
+                const uint32_t n = src.points(r.index);
+                scratch.assign(src.xy + 2 * src.begin(r.index), src.xy + 2 * src.begin(r.index) + 2 * n);
+                Array<Vec2> offsets = {};
+                r.repetition.get_offsets(offsets);
+                for (uint64_t c = 1; c < offsets.count; c++) {
+                    const Vec2 d = xf.apply_linear(offsets[c]);
+                    Affine2D shift = last ? Affine2D{} : m;
+                    shift.tx += d.x;
+                    shift.ty += d.y;
+                    append_transformed(dst, scratch.data(), n, !last, shift);
+                }
+                offsets.clear();
+            }
+            if (last) layer.clear();
+        }
+        if (last) g_shapes->cells.erase(cell);
+    }
+
+    for (uint64_t i = 0; i < cell->polygon_array.count; i++) {
+        Polygon* poly = cell->polygon_array[i];
+        append_gdstk_polygon(out[poly->tag].list, *poly, xf);
+    }
+
+    // Paths are built into polygons one at a time: to_polygons copies the
+    // path's repetition onto each polygon it makes.
+    Array<Polygon*> path_polygons = {};
+    auto emit_path_polygons = [&]() {
+        for (uint64_t k = 0; k < path_polygons.count; k++) {
+            Polygon* poly = path_polygons[k];
+            append_gdstk_polygon(out[poly->tag].list, *poly, xf);
+            poly->clear();
+            free_allocation(poly);
+        }
+        path_polygons.count = 0;
+    };
+    for (uint64_t i = 0; i < cell->flexpath_array.count; i++) {
+        cell->flexpath_array[i]->to_polygons(false, 0, path_polygons);
+        emit_path_polygons();
+    }
+    for (uint64_t i = 0; i < cell->robustpath_array.count; i++) {
+        cell->robustpath_array[i]->to_polygons(false, 0, path_polygons);
+        emit_path_polygons();
+    }
+    path_polygons.clear();
+
+    if (last) {
+        for (uint64_t i = 0; i < cell->polygon_array.count; i++) {
+            cell->polygon_array[i]->clear();
+            free_allocation(cell->polygon_array[i]);
+        }
+        cell->polygon_array.clear();
+        for (uint64_t i = 0; i < cell->flexpath_array.count; i++) {
+            cell->flexpath_array[i]->clear();
+            free_allocation(cell->flexpath_array[i]);
+        }
+        cell->flexpath_array.clear();
+        for (uint64_t i = 0; i < cell->robustpath_array.count; i++) {
+            cell->robustpath_array[i]->clear();
+            free_allocation(cell->robustpath_array[i]);
+        }
+        cell->robustpath_array.clear();
+    }
+}
+
+// The whole subtree under `cell`, every reference and repetition expanded,
+// in the frame `xf` maps from.
+void flatten_subtree(Cell* cell, const Affine2D& xf, WorldLayers& out) {
+    emit_own_geometry(cell, xf, out);
+    for (uint64_t i = 0; i < cell->reference_array.count; i++) {
+        Reference* ref = cell->reference_array[i];
+        if (ref->type != ReferenceType::Cell || ref->cell == nullptr) continue;
+        Vec2 zero = {0, 0};
+        Array<Vec2> offsets = {};
+        if (ref->repetition.type != RepetitionType::None) {
+            ref->repetition.get_offsets(offsets);
+        } else {
+            offsets.count = 1;
+            offsets.items = &zero;
+        }
+        for (uint64_t k = 0; k < offsets.count; k++) {
+            flatten_subtree(ref->cell, compose_affine(xf, reference_placement(ref, offsets[k])), out);
+        }
+        if (ref->repetition.type != RepetitionType::None) offsets.clear();
+    }
+}
 
 // Fully flattens cell's whole subtree into concrete polygons in the cell's
 // own local frame (every reference and repetition expanded, no instancing) --
@@ -3720,14 +3889,8 @@ struct InstanceGroupPolys {
 // instancing to a single level (an instanced cell's template may itself
 // contain other instanced cells, but along any path collect_instanced stops
 // at the outermost one -- see its comment -- so nothing is double-drawn).
-void build_cell_template(Cell* cell, std::unordered_map<uint64_t, std::vector<Polygon*>>& out_by_layer) {
-    Array<Polygon*> polygons = {};
-    cell->get_polygons(true, true, -1, false, 0, polygons);
-    for (uint64_t i = 0; i < polygons.count; i++) {
-        Polygon* poly = polygons[i];
-        out_by_layer[poly->tag].push_back(poly);
-    }
-    polygons.clear();
+void build_cell_template(Cell* cell, WorldLayers& out_by_layer) {
+    flatten_subtree(cell, Affine2D{}, out_by_layer);
 }
 
 // Number of expanded instances of each cell across the whole rendered design
@@ -3836,6 +3999,11 @@ constexpr double kRobustPathPointsPerSegment = 16.0;
 // the other, so it costs two points per spine point.
 double own_point_count(const Cell* cell) {
     double total = 0.0;
+    if (g_shapes) {
+        if (const layout_reader::CellShapes* shapes = g_shapes->find(cell)) {
+            for (const layout_reader::LayerShapes& layer : shapes->layers) total += (double)layer.expanded_points();
+        }
+    }
     for (uint64_t i = 0; i < cell->polygon_array.count; i++) {
         const Polygon* poly = cell->polygon_array[i];
         uint64_t rep = poly->repetition.get_count();
@@ -3944,6 +4112,80 @@ std::unordered_map<Cell*, bool> choose_instanced_cells(Library& lib,
     return instanced;
 }
 
+// How many times the flatten reads each cell's own geometry, into
+// g_visits_left: once for every time collect_instanced walks into it (S),
+// plus once for every time an instanced cell's unit shape is built through it
+// (T). S(c) is the cell's count as a root plus, unless c is instanced, its
+// parents' S times their references' copies. A cell is a group -- one unit
+// shape -- when it is instanced and some walked parent places it; T(c) is one
+// for that plus its parents' T times copies. Doubles, saturating: a count
+// past 2^53 is never brought to zero, so that cell is simply never consumed
+// early.
+void compute_visit_counts(Library& lib, const std::vector<Cell*>& roots,
+                          const std::unordered_map<Cell*, bool>& instanced) {
+    g_visits_left.clear();
+    std::unordered_map<Cell*, std::vector<std::pair<Cell*, double>>> preds;
+    for (uint64_t i = 0; i < lib.cell_array.count; i++) {
+        Cell* parent = lib.cell_array[i];
+        for (uint64_t r = 0; r < parent->reference_array.count; r++) {
+            Reference* ref = parent->reference_array[r];
+            if (ref->type != ReferenceType::Cell || ref->cell == nullptr) continue;
+            const uint64_t rep_count = ref->repetition.get_count();
+            preds[ref->cell].push_back({parent, rep_count > 0 ? (double)rep_count : 1.0});
+        }
+    }
+    std::unordered_map<Cell*, double> base;
+    for (Cell* root : roots) base[root] += 1.0;
+    auto is_instanced = [&instanced](Cell* c) {
+        auto it = instanced.find(c);
+        return it != instanced.end() && it->second;
+    };
+
+    std::unordered_map<Cell*, double> s_memo, t_memo;
+    std::unordered_map<Cell*, int> s_visiting, t_visiting;
+    std::function<double(Cell*)> walked = [&](Cell* c) -> double {
+        auto m = s_memo.find(c);
+        if (m != s_memo.end()) return m->second;
+        if (s_visiting[c]) return 0.0;  // malformed cyclic library
+        s_visiting[c] = 1;
+        double total = base.count(c) ? base[c] : 0.0;
+        if (!is_instanced(c)) {
+            auto it = preds.find(c);
+            if (it != preds.end()) {
+                for (const auto& pr : it->second) total = std::min(kInstanceCountCap, total + walked(pr.first) * pr.second);
+            }
+        }
+        s_visiting[c] = 0;
+        s_memo[c] = total;
+        return total;
+    };
+    std::function<double(Cell*)> templated = [&](Cell* c) -> double {
+        auto m = t_memo.find(c);
+        if (m != t_memo.end()) return m->second;
+        if (t_visiting[c]) return 0.0;
+        t_visiting[c] = 1;
+        double total = 0.0;
+        bool placed_by_walked = false;
+        auto it = preds.find(c);
+        if (it != preds.end()) {
+            for (const auto& pr : it->second) {
+                if (walked(pr.first) > 0.0) placed_by_walked = true;
+                total = std::min(kInstanceCountCap, total + templated(pr.first) * pr.second);
+            }
+        }
+        if (is_instanced(c) && placed_by_walked) total = std::min(kInstanceCountCap, total + 1.0);
+        t_visiting[c] = 0;
+        t_memo[c] = total;
+        return total;
+    };
+    for (uint64_t i = 0; i < lib.cell_array.count; i++) {
+        Cell* c = lib.cell_array[i];
+        const double visits = walked(c) + templated(c);
+        // A count this large is not exact; leave the cell for the final free.
+        g_visits_left[c] = visits >= 9.0e15 ? HUGE_VAL : visits;
+    }
+}
+
 // Walks cell's reference tree under the accumulated transform `current`,
 // splitting geometry into:
 //   * by_layer_static -- plain per-layer polygons already in world space, for
@@ -3959,21 +4201,12 @@ std::unordered_map<Cell*, bool> choose_instanced_cells(Library& lib,
 // descends into; an instanced cell's labels are expanded per instance by the
 // caller, since the walk stops there.
 void collect_instanced(Cell* cell, const Affine2D& current,
-                       const std::unordered_map<Cell*, bool>& instanced,
-                       std::unordered_map<uint64_t, std::vector<Polygon*>>& by_layer_static,
+                       const std::unordered_map<Cell*, bool>& instanced, WorldLayers& by_layer_static,
                        std::unordered_map<Cell*, InstanceGroupPolys>& groups, LabelSink& labels) {
-    // This cell's own polygons/paths only (depth=0); apply_repetitions still
-    // expands any repetition attached directly to a polygon/path (a rarer
-    // feature distinct from a Reference's repetition), left as static
-    // geometry.
-    Array<Polygon*> own_polygons = {};
-    cell->get_polygons(true, true, 0, false, 0, own_polygons);
-    for (uint64_t i = 0; i < own_polygons.count; i++) {
-        Polygon* poly = own_polygons[i];
-        transform_points(poly->point_array, current, /*with_translation=*/true);
-        by_layer_static[poly->tag].push_back(poly);
-    }
-    own_polygons.clear();
+    // This cell's own polygons/paths only; any repetition attached directly
+    // to a polygon/path (a rarer feature distinct from a Reference's
+    // repetition) is expanded, left as static geometry.
+    emit_own_geometry(cell, current, by_layer_static);
 
     // This cell's own labels (depth=0, repetitions expanded exactly like the
     // polygons above), moved into world space. get_labels hands back copies,
@@ -4159,6 +4392,26 @@ HierBox spread_repetition(const HierBox& box, const Repetition& repetition) {
 // largest cell in the design is the last thing to spend the heap on.
 HierBox own_geometry_box(Cell* cell) {
     HierBox box;
+
+    // The stored polygons: their box as read, then each repeated one spread
+    // over its repetition.
+    if (const layout_reader::CellShapes* shapes = g_shapes ? g_shapes->find(cell) : nullptr) {
+        const double f = g_shapes->factor;
+        if (shapes->min_x <= shapes->max_x) {
+            box.add(Vec2{shapes->min_x * f, shapes->min_y * f});
+            box.add(Vec2{shapes->max_x * f, shapes->max_y * f});
+        }
+        for (const layout_reader::LayerShapes& layer : shapes->layers) {
+            for (const layout_reader::RepEntry& r : layer.reps) {
+                const layout_reader::PolyBlock& b = layer.list.blocks[r.block];
+                HierBox shape;
+                for (uint32_t k = b.begin(r.index); k < b.end(r.index); k++) {
+                    shape.add(Vec2{layout_reader::word_int(b.xy[2 * k]) * f, layout_reader::word_int(b.xy[2 * k + 1]) * f});
+                }
+                box.add(spread_repetition(shape, r.repetition));
+            }
+        }
+    }
 
     for (uint64_t i = 0; i < cell->polygon_array.count; i++) {
         Polygon* poly = cell->polygon_array[i];
@@ -4479,8 +4732,9 @@ val build_hierarchy(Library& lib, const std::vector<Cell*>& roots, const kfactor
         cell_entry.set("name", std::string(cell->name ? cell->name : ""));
         // Own elements only -- the tree shows what each cell contributes
         // itself, with its children listed right below it.
+        const layout_reader::CellShapes* stored = g_shapes ? g_shapes->find(cell) : nullptr;
         cell_entry.set("polygons", (double)(cell->polygon_array.count + cell->flexpath_array.count +
-                                            cell->robustpath_array.count));
+                                            cell->robustpath_array.count + (stored ? stored->polygons : 0)));
         cell_entry.set("labels", (double)cell->label_array.count);
         cell_entry.set("bbox", hier_box_to_val(boxes[cell]));
         cell_entry.set("refs", refs);
@@ -4897,9 +5151,49 @@ bool on_resize(int /*eventType*/, const EmscriptenUiEvent* /*e*/, void* /*userDa
 // applies (design bbox for static layers, unit-shape bbox for a group -- see
 // parseGdsToLayers). Frees every Polygon* in polys before returning.
 
-val build_layer_entry(uint64_t tag, std::vector<Polygon*>& polys, uint64_t& out_polygon_count,
-                      double& out_min_x, double& out_max_x, double& out_min_y, double& out_max_y,
-                      uint64_t stripe_index = 0, uint64_t stripe_count = 1) {
+// Output a layer is built into in pieces of 64 KB, for the same reason the
+// input comes in blocks (see layout_reader::PolyBlock): no doubling, and each
+// piece fits the space a consumed input block just gave back.
+template <typename T>
+struct Chunked {
+    static constexpr size_t kChunk = 16384;
+    std::vector<std::vector<T>> chunks;
+    size_t size = 0;
+    void push(T v) {
+        if (chunks.empty() || chunks.back().size() == kChunk) {
+            chunks.emplace_back();
+            chunks.back().reserve(kChunk);
+        }
+        chunks.back().push_back(v);
+        size++;
+    }
+    // Copies the pieces into `array` from `at` on, freeing each as it goes.
+    void move_into(val& array, size_t at) {
+        for (std::vector<T>& c : chunks) {
+            array.call<void>("set", typed_memory_view(c.size(), c.data()), at);
+            at += c.size();
+            std::vector<T>().swap(c);
+        }
+        chunks.clear();
+        size = 0;
+    }
+};
+
+// One layer's flattened polygons, triangulated, as the plain typed arrays the
+// main thread uploads as they are (see upload_geometry):
+//   vertices        x,y floats: every polygon's outline points, back to back,
+//                   then the extra points fracture() added for fills it had
+//                   to cut up -- outline points first, so the pick pass can
+//                   draw just those as snap targets;
+//   outlineIndices  each polygon's boundary as GL_LINES pairs into vertices,
+//                   closing edge included;
+//   fillIndices     triangles into vertices.
+// A triangle no longer carries its own copies of its corners, and nothing has
+// to be expanded on the main thread before it reaches the GPU. Frees the
+// layer's blocks as it consumes them, and reports the box of what it built.
+val build_layer_entry(uint64_t tag, WorldLayer& layer, uint64_t& out_polygon_count, double& out_min_x,
+                      double& out_max_x, double& out_min_y, double& out_max_y, uint64_t stripe_index = 0,
+                      uint64_t stripe_count = 1) {
     out_min_x = HUGE_VAL;
     out_max_x = -HUGE_VAL;
     out_min_y = HUGE_VAL;
@@ -4910,106 +5204,155 @@ val build_layer_entry(uint64_t tag, std::vector<Polygon*>& polys, uint64_t& out_
     // planShards). The polygons this call skips still belong to it and are
     // still freed below -- it is only their geometry that another shard is
     // producing. Order is what makes the stripes line up: every shard walks
-    // the same hierarchy in the same order, and gdstk's tag filter removes a
-    // shape as soon as it is read, so what survives keeps the order it had.
-    auto in_stripe = [stripe_index, stripe_count](size_t i) {
+    // the same hierarchy in the same order, and the shape filter drops a shape
+    // as soon as it is read, so what survives keeps the order it had.
+    auto in_stripe = [stripe_index, stripe_count](uint64_t i) {
         return stripe_count <= 1 || i % stripe_count == stripe_index;
     };
 
+    // Outline points come first in `vertices`; fracture's extra points are
+    // numbered from where they end.
     out_polygon_count = 0;
-    uint64_t point_total = 0;
-    for (size_t i = 0; i < polys.size(); i++) {
-        if (!in_stripe(i)) continue;
-        out_polygon_count++;
-        point_total += polys[i]->point_array.count;
+    uint64_t outline_points = 0;
+    {
+        uint64_t i = 0;
+        for (const layout_reader::PolyBlock& b : layer.list.blocks) {
+            for (uint32_t k = 0; k < b.count; k++, i++) {
+                if (!in_stripe(i)) continue;
+                out_polygon_count++;
+                outline_points += b.points(k);
+            }
+        }
     }
 
-    std::vector<float> outline_vertices;
-    outline_vertices.reserve(point_total * 2);
-    std::vector<float> fill_vertices;
-    // [first, count] pairs, flat: one val::array()/push per polygon crossed
-    // the embind boundary 300k+ times on a routing layer and cost more than
-    // the triangulation itself, and a typed array is transferable rather than
-    // structured-cloned on its way back from the worker.
-    std::vector<uint32_t> outline_ranges;
+    Chunked<float> vertices;
+    Chunked<float> extra_vertices;
+    Chunked<uint32_t> outline_indices;
+    Chunked<uint32_t> fill_indices;
+    uint32_t next_vertex = 0;
+    uint64_t next_extra = outline_points;
+    Array<Vec2> pts = {};
     std::vector<uint32_t> tri_indices;
 
-    // Fill is drawn as one flat glDrawArrays over the whole layer, so unlike
-    // the outline it needs no per-polygon range -- just the vertices.
-    auto append_fill = [&](const Array<Vec2>& pts, const std::vector<uint32_t>& indices) {
-        for (uint32_t idx : indices) {
-            const Vec2& pt = pts[idx];
-            fill_vertices.push_back((float)pt.x);
-            fill_vertices.push_back((float)pt.y);
-        }
-    };
+    uint64_t i = 0;
+    for (layout_reader::PolyBlock& b : layer.list.blocks) {
+        for (uint32_t k = 0; k < b.count; k++, i++) {
+            if (!in_stripe(i)) continue;
+            const uint32_t n = b.points(k);
+            const uint32_t first = next_vertex;
+            pts.count = 0;
+            pts.ensure_slots(n);
+            for (uint32_t q = b.begin(k); q < b.end(k); q++) {
+                const float x = layout_reader::word_float(b.xy[2 * q]);
+                const float y = layout_reader::word_float(b.xy[2 * q + 1]);
+                vertices.push(x);
+                vertices.push(y);
+                pts.append_unsafe(Vec2{x, y});
+                out_min_x = std::min(out_min_x, (double)x);
+                out_max_x = std::max(out_max_x, (double)x);
+                out_min_y = std::min(out_min_y, (double)y);
+                out_max_y = std::max(out_max_y, (double)y);
+            }
+            next_vertex += n;
+            // A degenerate single-point polygon has no edge to draw.
+            if (n >= 2) {
+                for (uint32_t q = 0; q < n; q++) {
+                    outline_indices.push(first + q);
+                    outline_indices.push(first + (q + 1 == n ? 0 : q + 1));
+                }
+            }
 
-    for (size_t poly_index = 0; poly_index < polys.size(); poly_index++) {
-        if (!in_stripe(poly_index)) continue;
-        Polygon* poly = polys[poly_index];
-        uint32_t first = (uint32_t)(outline_vertices.size() / 2);
-        for (uint64_t i = 0; i < poly->point_array.count; i++) {
-            const Vec2& pt = poly->point_array[i];
-            outline_vertices.push_back((float)pt.x);
-            outline_vertices.push_back((float)pt.y);
-            out_min_x = std::min(out_min_x, pt.x);
-            out_max_x = std::max(out_max_x, pt.x);
-            out_min_y = std::min(out_min_y, pt.y);
-            out_max_y = std::max(out_max_y, pt.y);
-        }
-        outline_ranges.push_back(first);
-        outline_ranges.push_back((uint32_t)poly->point_array.count);
-
-        tri_indices.clear();
-        triangulate(poly->point_array, tri_indices);
-        // A simple polygon with n vertices triangulates into exactly n-2
-        // triangles; fewer means triangulate() declined (over the point cap)
-        // or bailed partway (degenerate input, e.g. the self-touching comb
-        // slits some tools emit to represent holes). Fall back to gdstk's
-        // fracture(), whose horizontal/vertical cuts both bound the piece
-        // size and split away most degeneracies, and triangulate the pieces.
-        // Fill only -- the outline above still traces the original polygon,
-        // and the seams the cuts introduce are invisible: normal mode never
-        // strokes fill internals, and merge mode's coverage mask unions the
-        // pieces back together.
-        uint64_t n = poly->point_array.count;
-        bool complete = n >= 3 && tri_indices.size() == (size_t)(n - 2) * 3;
-        if (complete || n < 3) {
-            append_fill(poly->point_array, tri_indices);
-        } else {
+            tri_indices.clear();
+            triangulate(pts, tri_indices);
+            // A simple polygon with n vertices triangulates into exactly n-2
+            // triangles; fewer means triangulate() declined (over the point
+            // cap) or bailed partway (degenerate input, e.g. the self-touching
+            // comb slits some tools emit to represent holes). Fall back to
+            // gdstk's fracture(), whose horizontal/vertical cuts both bound
+            // the piece size and split away most degeneracies, and triangulate
+            // the pieces. Fill only -- the outline above still traces the
+            // original polygon, and the seams the cuts introduce are
+            // invisible: normal mode never strokes fill internals, and merge
+            // mode's coverage mask unions the pieces back together.
+            //
+            // Complete means the triangles cover the polygon's area. Not "n-2
+            // triangles": the ear clipper drops collinear and repeated points,
+            // and a curve with a few of those triangulates completely into
+            // fewer, which used to send every such curve through fracture()
+            // for nothing.
+            bool complete = false;
+            if (n >= 3 && !tri_indices.empty()) {
+                double polygon_area = 0.0;
+                for (uint32_t q = 0, r = n - 1; q < n; r = q++) {
+                    polygon_area += pts[r].x * pts[q].y - pts[q].x * pts[r].y;
+                }
+                polygon_area = std::fabs(polygon_area) * 0.5;
+                double covered = 0.0;
+                for (size_t t = 0; t + 2 < tri_indices.size(); t += 3) {
+                    const Vec2& a = pts[tri_indices[t]];
+                    const Vec2& b2 = pts[tri_indices[t + 1]];
+                    const Vec2& c = pts[tri_indices[t + 2]];
+                    covered += std::fabs((b2.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b2.y - a.y)) * 0.5;
+                }
+                complete = std::fabs(covered - polygon_area) <= 1e-6 * polygon_area + 1e-12;
+            }
+            if (complete || n < 3) {
+                for (uint32_t idx : tri_indices) fill_indices.push(first + idx);
+                continue;
+            }
+            Polygon whole = {};
+            whole.point_array = pts;  // borrowed; handed back below
             Array<Polygon*> pieces = {};
             // precision = 1e-3: coordinates are in microns (see read_layout's
             // unit argument), so cuts snap to a 1 nm grid.
-            poly->fracture(kFracturePieceSize, 1e-3, pieces);
+            whole.fracture(kFracturePieceSize, 1e-3, pieces);
+            whole.point_array = Array<Vec2>{};
             if (pieces.count == 0) {
                 // fracture had nothing to offer -- keep whatever partial
                 // triangulation the ear clipper managed.
-                append_fill(poly->point_array, tri_indices);
+                for (uint32_t idx : tri_indices) fill_indices.push(first + idx);
             }
             for (uint64_t p = 0; p < pieces.count; p++) {
                 Polygon* piece = pieces[p];
                 tri_indices.clear();
                 triangulate(piece->point_array, tri_indices);
-                append_fill(piece->point_array, tri_indices);
+                for (uint32_t idx : tri_indices) fill_indices.push((uint32_t)(next_extra + idx));
+                for (uint64_t q = 0; q < piece->point_array.count; q++) {
+                    extra_vertices.push((float)piece->point_array[q].x);
+                    extra_vertices.push((float)piece->point_array[q].y);
+                }
+                next_extra += piece->point_array.count;
                 piece->clear();
                 free_allocation(piece);
             }
             pieces.clear();
         }
+        b.release();
     }
+    pts.clear();
+    layer.list.clear();
 
     val layer_entry = val::object();
     layer_entry.set("layer", get_layer(tag));
     layer_entry.set("datatype", get_type(tag));
-    layer_entry.set("outlineVertices", to_float32_array(outline_vertices));
-    layer_entry.set("outlineRanges", to_uint32_array(outline_ranges));
-    layer_entry.set("fillVertices", to_float32_array(fill_vertices));
-
-    for (Polygon* poly : polys) {
-        poly->clear();
-        free_allocation(poly);
-    }
-
+    val vertex_array = val::global("Float32Array").new_(vertices.size + extra_vertices.size);
+    const size_t outline_floats = vertices.size;
+    vertices.move_into(vertex_array, 0);
+    extra_vertices.move_into(vertex_array, outline_floats);
+    layer_entry.set("vertices", vertex_array);
+    layer_entry.set("outlineVertexCount", (double)outline_points);
+    val outline_array = val::global("Uint32Array").new_(outline_indices.size);
+    outline_indices.move_into(outline_array, 0);
+    layer_entry.set("outlineIndices", outline_array);
+    val fill_array = val::global("Uint32Array").new_(fill_indices.size);
+    fill_indices.move_into(fill_array, 0);
+    layer_entry.set("fillIndices", fill_array);
+    layer_entry.set("polygonCount", (double)out_polygon_count);
+    const bool have_box = out_polygon_count > 0 && out_min_x <= out_max_x;
+    layer_entry.set("minX", have_box ? out_min_x : 0.0);
+    layer_entry.set("maxX", have_box ? out_max_x : 0.0);
+    layer_entry.set("minY", have_box ? out_min_y : 0.0);
+    layer_entry.set("maxY", have_box ? out_max_y : 0.0);
     return layer_entry;
 }
 
@@ -5053,15 +5396,15 @@ void attach_labels(val& layer_entry, const std::vector<CollectedLabel>& labels, 
 // One layer's worth of build_layer_entry work, queued so that all of it --
 // static layers, label-only layers, and every instance group's unit shape --
 // can be run as a single pass with one honest progress denominator (see
-// parseGdsToLayers). polys stays owned by the map the job was queued from;
-// build_layer_entry frees the polygons out of it.
+// parseGdsToLayers). The layer stays owned by the map the job was queued
+// from; build_layer_entry frees its blocks as it builds.
 struct LayerJob {
     uint64_t tag = 0;
     // Which slice of this layer's polygons is this call's to build, when the
     // layer is shared with other shards (see build_layer_entry).
     uint64_t stripe_index = 0;
     uint64_t stripe_count = 1;
-    std::vector<Polygon*>* polys = nullptr;
+    WorldLayer* polys = nullptr;
     val entry = val::undefined();
     uint64_t polygon_count = 0;
     double min_x = HUGE_VAL, max_x = -HUGE_VAL, min_y = HUGE_VAL, max_y = -HUGE_VAL;
@@ -5099,8 +5442,8 @@ struct UploadedGeometry {
     GLuint outline_ebo = 0;
     GLsizei outline_index_count = 0;
     GLsizei outline_vertex_count = 0;
-    GLuint fill_vbo = 0;
-    GLsizei fill_vertex_count = 0;
+    GLuint fill_ebo = 0;
+    GLsizei fill_index_count = 0;
     uint32_t polygon_count = 0;
     float min_x = HUGE_VAL, max_x = -HUGE_VAL, min_y = HUGE_VAL, max_y = -HUGE_VAL;
 };
@@ -5139,77 +5482,45 @@ void upload_labels(LayerBuffer& layer, val entry) {
     }
 }
 
+// A buffer filled straight from a JS typed array: the bytes go from the
+// array the Worker transferred to the GPU without a stop on this module's
+// heap, which the main thread would otherwise need as large as the biggest
+// layer and could never give back. 0 for an empty array.
+GLuint upload_js_buffer(GLenum target, val data) {
+    const size_t bytes = data["byteLength"].as<size_t>();
+    if (bytes == 0) return 0;
+    GLuint id = 0;
+    glGenBuffers(1, &id);
+    glBindBuffer(target, id);
+    EM_ASM({ GLctx.bufferData($0, Emval.toValue($1), $2); }, target, data.as_handle(), GL_STATIC_DRAW);
+    size_t& slot = g_buffer_bytes[id];
+    g_gpu_buffer_bytes -= slot;
+    slot = bytes;
+    g_gpu_buffer_bytes += slot;
+    return id;
+}
+
 UploadedGeometry upload_geometry(val entry) {
     UploadedGeometry g;
-
-    // convertJSArrayToNumberVector does one bulk typed_memory_view copy;
-    // vecFromJSArray would marshal one element at a time, which is too slow
-    // for vertex buffers that can run into the millions of floats.
-    std::vector<float> outline_vertices = convertJSArrayToNumberVector<float>(entry["outlineVertices"]);
-    std::vector<float> fill_vertices = convertJSArrayToNumberVector<float>(entry["fillVertices"]);
-
-    // Flat [first, count] pairs -- one bulk copy, versus the three embind
-    // round-trips per polygon that reading an array of two-element JS arrays
-    // element by element used to cost.
-    std::vector<uint32_t> outline_ranges = convertJSArrayToNumberVector<uint32_t>(entry["outlineRanges"]);
-    unsigned outline_range_count = (unsigned)(outline_ranges.size() / 2);
-    // Indices for outline_ebo: each polygon's boundary expanded into explicit
-    // GL_LINES edge pairs -- (v0,v1), (v1,v2) ... (vN-1,v0), with the closing
-    // edge written out rather than implied. Costs ~2 indices per vertex
-    // instead of ~1, and in exchange the whole layer/batch still draws in one
-    // glDraw(Elements|ElementsInstanced) call (see draw_frame), with no
-    // restart markers and no line-loop topology.
-    //
-    // This used to be restart-joined GL_LINE_LOOPs, which is a worse deal than
-    // the index count suggests: no modern GPU API has a line-loop primitive
-    // (not D3D11/12, not Vulkan, not Metal -- it is an OpenGL legacy topology
-    // that survived into GLES 3.0 and hence WebGL2), so ANGLE has to
-    // synthesize the closing edge on every backend, and the restart markers
-    // additionally force it to scan the index stream for topology breaks. A
-    // plain line list passes through unconverted everywhere.
-    std::vector<uint32_t> outline_indices;
-    outline_indices.reserve(outline_vertices.size());
-    for (unsigned r = 0; r < outline_range_count; r++) {
-        uint32_t first = outline_ranges[r * 2];
-        uint32_t count = outline_ranges[r * 2 + 1];
-        PolygonRange pr = make_range(outline_vertices, (GLint)first, (GLsizei)count);
-        g.min_x = std::min(g.min_x, pr.min_x);
-        g.max_x = std::max(g.max_x, pr.max_x);
-        g.min_y = std::min(g.min_y, pr.min_y);
-        g.max_y = std::max(g.max_y, pr.max_y);
-        // A degenerate single-point range has no edge to draw; the loop below
-        // would emit the zero-length pair (v0,v0) for it.
-        if (count < 2) continue;
-        for (uint32_t k = 0; k < count; k++) {
-            outline_indices.push_back(first + k);
-            outline_indices.push_back(first + (k + 1 == count ? 0 : k + 1));
-        }
+    val vertices = entry["vertices"];
+    val outline_indices = entry["outlineIndices"];
+    val fill_indices = entry["fillIndices"];
+    // Element buffers are bound into whichever VAO is current, so none is.
+    glBindVertexArray(0);
+    g.outline_vbo = upload_js_buffer(GL_ARRAY_BUFFER, vertices);
+    g.outline_ebo = upload_js_buffer(GL_ELEMENT_ARRAY_BUFFER, outline_indices);
+    g.fill_ebo = upload_js_buffer(GL_ELEMENT_ARRAY_BUFFER, fill_indices);
+    glBindVertexArray(g_vao);
+    g.outline_vertex_count = (GLsizei)entry["outlineVertexCount"].as<double>();
+    g.outline_index_count = g.outline_ebo ? (GLsizei)outline_indices["length"].as<double>() : 0;
+    g.fill_index_count = g.fill_ebo ? (GLsizei)fill_indices["length"].as<double>() : 0;
+    g.polygon_count = (uint32_t)entry["polygonCount"].as<double>();
+    if (g.polygon_count > 0) {
+        g.min_x = (float)entry["minX"].as<double>();
+        g.max_x = (float)entry["maxX"].as<double>();
+        g.min_y = (float)entry["minY"].as<double>();
+        g.max_y = (float)entry["maxY"].as<double>();
     }
-    g.polygon_count = outline_range_count;
-    g.outline_vertex_count = (GLsizei)(outline_vertices.size() / 2);
-    g.fill_vertex_count = (GLsizei)(fill_vertices.size() / 2);
-
-    glGenBuffers(1, &g.outline_vbo);
-    glBindBuffer(GL_ARRAY_BUFFER, g.outline_vbo);
-    buffer_data_tracked(GL_ARRAY_BUFFER, g.outline_vbo, (GLsizeiptr)(outline_vertices.size() * sizeof(float)),
-                        outline_vertices.data(), GL_STATIC_DRAW);
-
-    if (!outline_indices.empty()) {
-        glGenBuffers(1, &g.outline_ebo);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.outline_ebo);
-        buffer_data_tracked(GL_ELEMENT_ARRAY_BUFFER, g.outline_ebo,
-                            (GLsizeiptr)(outline_indices.size() * sizeof(uint32_t)), outline_indices.data(),
-                            GL_STATIC_DRAW);
-        g.outline_index_count = (GLsizei)outline_indices.size();
-    }
-
-    if (!fill_vertices.empty()) {
-        glGenBuffers(1, &g.fill_vbo);
-        glBindBuffer(GL_ARRAY_BUFFER, g.fill_vbo);
-        buffer_data_tracked(GL_ARRAY_BUFFER, g.fill_vbo, (GLsizeiptr)(fill_vertices.size() * sizeof(float)),
-                            fill_vertices.data(), GL_STATIC_DRAW);
-    }
-
     return g;
 }
 
@@ -5226,9 +5537,9 @@ val parseGdsToLayers(const std::string& path, val options) {
     val result = val::object();
 
     // Sharding options, all absent in the single-worker case: `tags` limits
-    // the geometry this call reads to those layer/datatype pairs (see the
-    // split-parse note on read_layout), and labels/hierarchy let the shards
-    // that aren't shard 0 skip the parts of the result that describe the whole
+    // the geometry this call keeps to those layer/datatype pairs (the reader
+    // drops the rest as it reads them, see layout_reader.hpp), and
+    // labels/hierarchy let the shards that aren't shard 0 skip the parts of the result that describe the whole
     // design rather than a slice of it -- every shard reads the same records
     // and would otherwise produce N identical copies of each.
     Set<Tag> shard_tags = {};
@@ -5283,9 +5594,21 @@ val parseGdsToLayers(const std::string& path, val options) {
     report_progress("parsing", 0, 1);
     ErrorCode error_code = ErrorCode::NoError;
     gds_common::FileFormat format = gds_common::FileFormat::Gds;
-    Library lib = gds_common::read_layout(path.c_str(), 1e-6, 1e-2, &format, &error_code,
-                                          sharded ? &shard_tags : NULL);
+    // Shapes go to `store` as they are read rather than into the Library (see
+    // layout_reader.hpp); g_shapes points at it for the rest of the parse.
+    layout_reader::ShapeStore store;
+    int format_id = 0;
+    Library lib = layout_reader::read_layout(path.c_str(), 1e-6, 1e-2, &format_id, &error_code,
+                                             sharded ? &shard_tags : NULL, store);
+    format = (gds_common::FileFormat)format_id;
     shard_tags.clear();
+    struct ShapesInScope {
+        explicit ShapesInScope(layout_reader::ShapeStore* s) { g_shapes = s; }
+        ~ShapesInScope() {
+            g_shapes = nullptr;
+            g_visits_left.clear();
+        }
+    } shapes_in_scope(&store);
     // The staged bytes are dead the moment the reader is done with them, and
     // on a split parse every shard holds its own copy of the whole file (there
     // is no shared memory between workers), so dropping it here is worth a
@@ -5340,8 +5663,9 @@ val parseGdsToLayers(const std::string& path, val options) {
     // Decide which cells are reused enough to GPU-instance, then split the
     // design into static geometry + one instance group per instanced cell.
     std::unordered_map<Cell*, bool> instanced = choose_instanced_cells(lib, base_counts);
+    compute_visit_counts(lib, roots, instanced);
 
-    std::unordered_map<uint64_t, std::vector<Polygon*>> by_layer_static;
+    WorldLayers by_layer_static;
     std::unordered_map<Cell*, InstanceGroupPolys> groups;
     LabelSink labels;
     labels.enabled = want_labels;
@@ -5379,6 +5703,19 @@ val parseGdsToLayers(const std::string& path, val options) {
         EM_ASM({ console.log('[GDS] label limit reached (' + $0 + ') -- some labels will not be drawn'); },
                (double)kMaxLabels);
     }
+    if (store.clamped) {
+        EM_ASM({ console.warn('[GDS] coordinates beyond 32-bit database units were clamped'); });
+    }
+
+    // Everything below works from the flattened layers alone, so the
+    // Library and whatever the store still holds go now, before the
+    // triangulation's output is built. The groups' cell names are the one
+    // thing still wanted from them.
+    std::unordered_map<Cell*, std::string> group_names;
+    for (auto& kv : groups) group_names[kv.first] = kv.first->name ? kv.first->name : "";
+    store.cells.clear();
+    g_visits_left.clear();
+    lib.free_all();
 
     double min_x = HUGE_VAL, max_x = -HUGE_VAL;
     double min_y = HUGE_VAL, max_y = -HUGE_VAL;
@@ -5392,8 +5729,8 @@ val parseGdsToLayers(const std::string& path, val options) {
     // are emitted in (and so the order layers stack in), which is why the
     // shuffle permutes a separate index list rather than the jobs themselves.
     std::vector<LayerJob> jobs;
-    std::vector<Polygon*> no_polygons;  // label-only layers: text, no geometry
-    auto queue_job = [&jobs, &shard_stripes](uint64_t tag, std::vector<Polygon*>& polys) {
+    WorldLayer no_polygons;  // label-only layers: text, no geometry
+    auto queue_job = [&jobs, &shard_stripes](uint64_t tag, WorldLayer& polys) {
         LayerJob job;
         job.tag = tag;
         job.polys = &polys;
@@ -5421,14 +5758,14 @@ val parseGdsToLayers(const std::string& path, val options) {
     // split parse's shards share for the same group (see the `cell` field the
     // group entry carries).
     struct GroupJobs {
-        Cell* cell;
+        std::string name;
         InstanceGroupPolys* polys;
         size_t end;
     };
     std::vector<GroupJobs> group_job_ends;
     for (auto& kv : groups) {
         for (auto& entry : kv.second.by_layer_unit) queue_job(entry.first, entry.second);
-        group_job_ends.push_back({kv.first, &kv.second, jobs.size()});
+        group_job_ends.push_back({group_names[kv.first], &kv.second, jobs.size()});
     }
 
     std::vector<size_t> run_order(jobs.size());
@@ -5558,11 +5895,9 @@ val parseGdsToLayers(const std::string& path, val options) {
         // the GPU and N instanced draw calls a frame where there should be
         // one, so the main thread folds them back together by this name (see
         // mergeShardResults in viewer.js).
-        group_entry.set("cell", std::string(gr.cell && gr.cell->name ? gr.cell->name : ""));
+        group_entry.set("cell", gr.name);
         instance_groups_js.call<void>("push", group_entry);
     }
-
-    lib.free_all();
 
     // min > max is the "nothing at all in this layout" sentinel: neither a
     // polygon nor a label ever widened it (label origins count -- a layout
@@ -5686,7 +6021,13 @@ val inspectLoad(const std::string& path, val options) {
 
     ErrorCode error_code = ErrorCode::NoError;
     gds_common::FileFormat format = gds_common::FileFormat::Gds;
-    Library lib = gds_common::read_layout(path.c_str(), 1e-6, 1e-2, &format, &error_code, NULL);
+    // Read the way the parse reads (see layout_reader.hpp): the index takes
+    // each cell's polygons from the store, where they are already in the
+    // database units it keeps.
+    layout_reader::ShapeStore store;
+    int format_id = 0;
+    Library lib = layout_reader::read_layout(path.c_str(), 1e-6, 1e-2, &format_id, &error_code, NULL, store);
+    format = (gds_common::FileFormat)format_id;
     if (release_file) std::remove(path.c_str());
     if (gds_common::is_fatal(error_code)) {
         lib.free_all();
@@ -5695,7 +6036,8 @@ val inspectLoad(const std::string& path, val options) {
         return result;
     }
     g_inspect = std::make_unique<inspect::Index>();
-    g_inspect->build(lib, root_name);
+    g_inspect->build(lib, root_name, &store);
+    store.cells.clear();
     lib.free_all();
 
     result.set("ok", true);
@@ -5886,9 +6228,9 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
         layer_buffer.outline_ebo = g.outline_ebo;
         layer_buffer.outline_index_count = g.outline_index_count;
         layer_buffer.outline_vertex_count = g.outline_vertex_count;
-        layer_buffer.fill_vbo = g.fill_vbo;
-        layer_buffer.fill_vertex_count = g.fill_vertex_count;
-        layer_buffer.fill_vao = make_vao(g.fill_vbo, 0, 0);
+        layer_buffer.fill_ebo = g.fill_ebo;
+        layer_buffer.fill_index_count = g.fill_index_count;
+        layer_buffer.fill_vao = g.fill_ebo ? make_vao(g.outline_vbo, g.fill_ebo, 0) : 0;
         layer_buffer.outline_vao = make_vao(g.outline_vbo, g.outline_ebo, 0);
         layer_buffer.polygon_count = g.polygon_count;
         layer_buffer.min_x = g.min_x;
@@ -5956,15 +6298,15 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
             }
 
             InstancedBatch batch;
-            batch.fill_vbo = g.fill_vbo;
-            batch.fill_vertex_count = g.fill_vertex_count;
+            batch.fill_ebo = g.fill_ebo;
+            batch.fill_index_count = g.fill_index_count;
             batch.outline_vbo = g.outline_vbo;
             batch.outline_ebo = g.outline_ebo;
             batch.outline_index_count = g.outline_index_count;
             batch.outline_vertex_count = g.outline_vertex_count;
             batch.instance_vbo = instance_vbo;
             batch.instance_count = instance_count;
-            batch.fill_vao = make_vao(g.fill_vbo, 0, instance_vbo);
+            batch.fill_vao = g.fill_ebo ? make_vao(g.outline_vbo, g.fill_ebo, instance_vbo) : 0;
             batch.outline_vao = make_vao(g.outline_vbo, g.outline_ebo, instance_vbo);
             layer_buffer->instanced_batches.push_back(batch);
 

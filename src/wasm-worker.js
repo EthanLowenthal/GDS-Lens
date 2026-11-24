@@ -226,8 +226,7 @@ self.onmessage = (event) => {
                     "cells:", result.hierarchy ? result.hierarchy.cellCount : 0, "-- posting gdsResult back to main thread");
         const transferList = [];
         for (const layer of result.layers) {
-            transferList.push(layer.outlineVertices.buffer, layer.outlineRanges.buffer,
-                              layer.fillVertices.buffer);
+            transferList.push(layer.vertices.buffer, layer.outlineIndices.buffer, layer.fillIndices.buffer);
             // Label text (see attach_labels in renderer.cpp). Only the
             // top-level layer entries carry it -- an instanced cell's labels
             // are expanded into world space during the flatten, so the
@@ -238,8 +237,7 @@ self.onmessage = (event) => {
         for (const group of result.instanceGroups) {
             transferList.push(group.instances.buffer);
             for (const layer of group.layers) {
-                transferList.push(layer.outlineVertices.buffer, layer.outlineRanges.buffer,
-                                  layer.fillVertices.buffer);
+                transferList.push(layer.vertices.buffer, layer.outlineIndices.buffer, layer.fillIndices.buffer);
             }
         }
         // hierarchy (see build_hierarchy in renderer.cpp) is plain objects and
