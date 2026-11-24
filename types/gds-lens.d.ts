@@ -80,6 +80,25 @@ export interface Measurement {
     y1: number;
 }
 
+/** One edge pair placed in Edges mode, in µm. */
+export interface EdgeMeasurement {
+    /** The two edges, as picked. */
+    a: Measurement;
+    b: Measurement;
+    /**
+     * Degrees, 0 to 180: the angle the arc on screen shows, between the rays
+     * from where the edges' lines meet towards each edge. 0 when parallel.
+     */
+    angle: number;
+    /** The angle between the edges' lines, folded into 0 to 90 degrees. */
+    acuteAngle: number;
+    parallel: boolean;
+    /** The closest distance between the two edges; 0 when they touch or cross. */
+    distance: number;
+    /** The closest points: (x0, y0) on edge a, (x1, y1) on edge b. */
+    closest: Measurement;
+}
+
 /** Which top cell a layout draws, as `getTopCells()` reports it. */
 export interface TopCellInfo {
     /** The file's own top cells: the cells nothing else in it places. */
@@ -317,8 +336,14 @@ export interface ViewerSurface {
     getMeasurements(): Promise<Measurement[]>;
     /** Appends a finished ruler without disturbing measure mode or a ruler already mid-placement. */
     addMeasurement(x0: number, y0: number, x1: number, y1: number): Promise<void>;
-    /** Rulers do not survive a load into either slot -- re-add them after a `gds-load` if that matters to you. */
+    /**
+     * Removes every ruler and edge pair. Neither survives a load into either
+     * slot -- re-add them after a `gds-load` if that matters to you.
+     */
     clearMeasurements(): Promise<void>;
+    getEdgeMeasurements(): Promise<EdgeMeasurement[]>;
+    /** Appends a finished edge pair without disturbing one being picked. */
+    addEdgeMeasurement(a: Measurement, b: Measurement): Promise<void>;
 
     /**
      * Does what the action's key does. For a host that binds the keys itself
@@ -526,6 +551,8 @@ export declare class GdsLens extends HTMLElement {
     getMeasurements(): Promise<Measurement[]>;
     addMeasurement(x0: number, y0: number, x1: number, y1: number): Promise<void>;
     clearMeasurements(): Promise<void>;
+    getEdgeMeasurements(): Promise<EdgeMeasurement[]>;
+    addEdgeMeasurement(a: Measurement, b: Measurement): Promise<void>;
     unload(slot?: Slot): Promise<void>;
     setBlend(value: number): Promise<void>;
     getBlend(): Promise<number>;

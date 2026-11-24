@@ -67,6 +67,11 @@ a streaming WebAssembly compile — see
   and ASCII DRC results.
 - **Navigates hierarchy**. You can search cells and labels, and measure
   distances.
+- **Measures between edges**. In Edges mode, click two edges of the
+  layout's shapes. The viewer shows the angle between them, with an arc
+  where their lines meet, and the closest distance between the two edges.
+  The edges come from the file's own coordinates, so the angle is exact
+  rather than read off the screen.
 - **Inspects shapes**. In Pan mode, click a shape to select it. A card shows
   its layer, the cell that holds it and the path to that cell from the top,
   including which placement of a repeated cell it is in, and its bounding
@@ -137,7 +142,9 @@ The element exposes the following members:
 | `setLayerVisible(layer, datatype, visible)` | `Promise<void>` | Shows or hides one layer. |
 | `getMeasurements()` | `Promise<{x0,y0,x1,y1}[]>` | Every ruler on screen, in micron endpoints. |
 | `addMeasurement(x0, y0, x1, y1)` | `Promise<void>` | Places a finished ruler without disturbing measure mode. |
-| `clearMeasurements()` | `Promise<void>` | Removes every ruler. Rulers don't survive a reload either way. |
+| `clearMeasurements()` | `Promise<void>` | Removes every ruler and edge pair. Neither survives a reload. |
+| `getEdgeMeasurements()` | `Promise<EdgeMeasurement[]>` | Every edge pair from Edges mode: the two edges, the angle between them, and the closest distance and points. |
+| `addEdgeMeasurement(a, b)` | `Promise<void>` | Places a finished edge pair; `a` and `b` are `{x0,y0,x1,y1}` edges in µm. |
 | `unload(slot?)` | `Promise<void>` | Drops the second layout, leaving a single-layout viewer. |
 | `setBlend(t)` | `Promise<void>` | Crossfades two loaded layouts: `0` shows only A, `1` only B, between overlays them. |
 | `getBlend()` | `Promise<number>` | The current crossfade. |

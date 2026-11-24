@@ -358,6 +358,14 @@ export class GdsLens extends ElementBase {
         return (await this.ready).clearMeasurements();
     }
 
+    async getEdgeMeasurements() {
+        return (await this.ready).getEdgeMeasurements();
+    }
+
+    async addEdgeMeasurement(a, b) {
+        return (await this.ready).addEdgeMeasurement(a, b);
+    }
+
     // The shape a click on the canvas selected, and the same pick made from
     // code (world µm). See the click-to-inspect block in viewer.js.
     async getSelection() {

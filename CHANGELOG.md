@@ -9,6 +9,17 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Added
+
+- Edges mode, next to Pan and Measure. Click two edges of the layout's
+  shapes to see the angle between them and the closest distance between the
+  two edges. The edge under the pointer is highlighted before you click, the
+  edges come from the file's own coordinates, and an arc marks the angle
+  where the edges' lines meet. Edge pairs stay on screen like rulers, and the
+  panel's Measurements row and Escape clear them with the rulers.
+  `getEdgeMeasurements()` and `addEdgeMeasurement(a, b)` read and place them
+  from code.
+
 ## [1.7.2] - 2026-11-04
 
 ### Changed

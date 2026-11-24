@@ -637,6 +637,34 @@ float g_measure_x0 = 0.0f, g_measure_y0 = 0.0f;
 float g_measure_x1 = 0.0f, g_measure_y1 = 0.0f;
 GLuint g_measure_vbo = 0;
 
+// Edge measurements ("Edges" mode, see setEdgeMode): two edges of the layout's
+// own shapes and the angle between them, plus the closest distance between
+// the two segments. The renderer cannot find an edge itself -- the pick pass
+// gives a point on a line, not the line (see pick_snap_at) -- so viewer.js
+// asks the inspect Worker, which holds the exact outlines, and hands the edge
+// over with pickEdge. Doubles, since the readout is meant to be as exact as
+// the file's database unit; the drawing narrows them to float like the rest.
+struct EdgeSegment {
+    double x0, y0, x1, y1;
+};
+struct EdgeMeasurement {
+    EdgeSegment a, b;
+};
+bool g_edge_mode = false;
+std::vector<EdgeMeasurement> g_edge_measurements;
+bool g_edge_pending = false;  // first edge picked, waiting for the second
+EdgeSegment g_edge_first{};
+bool g_edge_hover_active = false;  // the edge a click would pick right now
+EdgeSegment g_edge_hover{};
+
+// Drops every edge measurement, the half-picked pair and the hover: every
+// path that drops the rulers drops these with them.
+void clear_edge_state() {
+    g_edge_measurements.clear();
+    g_edge_pending = false;
+    g_edge_hover_active = false;
+}
+
 // Where the ruler would land if clicked right now, when that's a snap onto real
 // geometry rather than the bare cursor position (see pick_snap_at). Drawn as a
 // small square while measure mode is on, so the snap is something you aim with
@@ -1592,17 +1620,162 @@ std::string measure_label_html(const Measurement& m) {
     return html;
 }
 
+// ---- Edge geometry -----------------------------------------------------------
+// What an edge pair is drawn and labelled from, worked out in one place so the
+// drawing, the label and getEdgeMeasurements cannot disagree.
+struct EdgeGeometry {
+    // The angle between the two edges as lines, folded into [0, 90].
+    double acute_deg = 0.0;
+    // The angle the arc is drawn through: between the rays from the lines'
+    // intersection towards each edge's midpoint, so it is the opening the
+    // user is looking at (a taper's, a corner's interior). Either acute_deg
+    // or its supplement.
+    double arc_deg = 0.0;
+    bool parallel = false;
+    // Where the lines meet, when they do.
+    double ix = 0.0, iy = 0.0;
+    // The closest points between the two segments, and their distance (0
+    // when the segments touch or cross).
+    double pax = 0.0, pay = 0.0, pbx = 0.0, pby = 0.0;
+    double distance = 0.0;
+};
+
+// Closest point to (px, py) on segment s, and the squared distance to it.
+double closest_on_segment(const EdgeSegment& s, double px, double py, double& cx, double& cy) {
+    const double dx = s.x1 - s.x0, dy = s.y1 - s.y0;
+    const double len2 = dx * dx + dy * dy;
+    double t = len2 > 0.0 ? ((px - s.x0) * dx + (py - s.y0) * dy) / len2 : 0.0;
+    t = std::clamp(t, 0.0, 1.0);
+    cx = s.x0 + t * dx;
+    cy = s.y0 + t * dy;
+    return (px - cx) * (px - cx) + (py - cy) * (py - cy);
+}
+
+EdgeGeometry edge_geometry(const EdgeSegment& a, const EdgeSegment& b) {
+    constexpr double kDeg = 180.0 / 3.14159265358979323846;
+    EdgeGeometry g;
+    const double ax = a.x1 - a.x0, ay = a.y1 - a.y0;
+    const double bx = b.x1 - b.x0, by = b.y1 - b.y0;
+    const double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+    const double cross = ax * by - ay * bx;
+    const double dot = ax * bx + ay * by;
+    g.acute_deg = std::atan2(std::fabs(cross), std::fabs(dot)) * kDeg;
+    // Parallel to within what a database unit can express over a 10 mm edge;
+    // anything closer is a line meeting the other kilometres away.
+    g.parallel = !(la > 0.0 && lb > 0.0) || std::fabs(cross) <= 1e-10 * la * lb;
+    g.arc_deg = g.acute_deg;
+
+    // Segment intersection, which is also the closest-points answer when it
+    // lies on both segments.
+    bool crossing = false;
+    if (!g.parallel) {
+        const double t = ((b.x0 - a.x0) * by - (b.y0 - a.y0) * bx) / cross;
+        const double u = ((b.x0 - a.x0) * ay - (b.y0 - a.y0) * ax) / cross;
+        g.ix = a.x0 + t * ax;
+        g.iy = a.y0 + t * ay;
+        const double eps = 1e-12;
+        crossing = t >= -eps && t <= 1.0 + eps && u >= -eps && u <= 1.0 + eps;
+        const double mid_ax = (a.x0 + a.x1) * 0.5 - g.ix, mid_ay = (a.y0 + a.y1) * 0.5 - g.iy;
+        const double mbx = (b.x0 + b.x1) * 0.5 - g.ix, mby = (b.y0 + b.y1) * 0.5 - g.iy;
+        const double ra = std::hypot(mid_ax, mid_ay), rb = std::hypot(mbx, mby);
+        if (ra > 0.0 && rb > 0.0) {
+            const double c = (mid_ax * mbx + mid_ay * mby) / (ra * rb);
+            g.arc_deg = std::acos(std::clamp(c, -1.0, 1.0)) * kDeg;
+        }
+    }
+    if (crossing) {
+        g.pax = g.pbx = g.ix;
+        g.pay = g.pby = g.iy;
+        g.distance = 0.0;
+        return g;
+    }
+    // Otherwise the closest pair has an endpoint of one segment in it.
+    double best = HUGE_VAL;
+    auto consider = [&](const EdgeSegment& s, double px, double py, bool point_on_a) {
+        double cx, cy;
+        const double d2 = closest_on_segment(s, px, py, cx, cy);
+        if (d2 >= best) return;
+        best = d2;
+        if (point_on_a) {
+            g.pax = px; g.pay = py; g.pbx = cx; g.pby = cy;
+        } else {
+            g.pax = cx; g.pay = cy; g.pbx = px; g.pby = py;
+        }
+    };
+    consider(b, a.x0, a.y0, true);
+    consider(b, a.x1, a.y1, true);
+    consider(a, b.x0, b.y0, false);
+    consider(a, b.x1, b.y1, false);
+    g.distance = std::sqrt(best);
+    return g;
+}
+
+// An angle in degrees with up to three decimals and no trailing zeros: 90°,
+// 37.5°, 26.565°.
+std::string format_degrees(double deg) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.3f", deg);
+    std::string s = buf;
+    if (s.find('.') != std::string::npos) {
+        while (!s.empty() && s.back() == '0') s.pop_back();
+        if (!s.empty() && s.back() == '.') s.pop_back();
+    }
+    if (s == "-0") s = "0";
+    return s + "\xC2\xB0";  // °
+}
+
+// An edge pair's readout: the angle the arc shows, its supplement, and the
+// closest distance between the edges.
+std::string edge_label_html(const EdgeMeasurement& m) {
+    const EdgeGeometry g = edge_geometry(m.a, m.b);
+    std::string html;
+    if (g.parallel) {
+        html = "<b>" + format_degrees(0.0) + "</b> parallel";
+    } else {
+        html = "<b>\xE2\x88\xA0 " + format_degrees(g.arc_deg) + "</b> (" + format_degrees(180.0 - g.arc_deg) + ")";
+    }
+    html += "<br>closest " + (g.distance > 0.0 ? format_distance_um(g.distance) : std::string("0 (edges meet)"));
+    return html;
+}
+
+// The first edge on its own, while the second is being chosen: its length and
+// the direction it runs, folded into [0, 180) since an edge has no direction.
+std::string edge_first_label_html(const EdgeSegment& s) {
+    const double dx = s.x1 - s.x0, dy = s.y1 - s.y0;
+    double deg = std::atan2(dy, dx) * 180.0 / 3.14159265358979323846;
+    if (deg < 0.0) deg += 180.0;
+    if (deg >= 180.0) deg -= 180.0;
+    return "<b>" + format_distance_um(std::hypot(dx, dy)) + "</b> \xC2\xB7 \xE2\x88\xA0 " + format_degrees(deg) +
+           "<br>click a second edge";
+}
+
+// Where an edge pair's label sits: on the closest-distance line when the
+// edges are apart, else just outside the arc.
+void edge_label_anchor(const EdgeMeasurement& m, float& wx, float& wy) {
+    const EdgeGeometry g = edge_geometry(m.a, m.b);
+    if (g.distance > 0.0) {
+        wx = (float)((g.pax + g.pbx) * 0.5);
+        wy = (float)((g.pay + g.pby) * 0.5);
+        return;
+    }
+    wx = (float)g.ix;
+    wy = (float)g.iy;
+}
+
 // Repositions/re-fills one .measure-label per ruler at that ruler's midpoint,
 // inside #measureLabels (viewer.html). Called from draw_frame so the labels
 // follow their world-space rulers across pan/zoom with no event plumbing of
 // their own; the divs are created and removed here as the ruler count changes,
-// since there is no fixed number of them any more.
+// since there is no fixed number of them any more. Edge pairs (and a first
+// edge waiting for its second) get labels in the same container, after the
+// rulers'.
 void update_measure_labels() {
     val document = val::global("document");
     val container = dom_root().call<val>("getElementById", std::string("measureLabels"));
     if (container.isNull() || container.isUndefined()) return;
 
-    const size_t needed = g_measurements.size() + (g_measure_pending ? 1 : 0);
+    const size_t rulers = g_measurements.size() + (g_measure_pending ? 1 : 0);
+    const size_t needed = rulers + g_edge_measurements.size() + (g_edge_pending ? 1 : 0);
     val children = container["children"];  // live collection
     while (children["length"].as<size_t>() < needed) {
         val div = document.call<val>("createElement", std::string("div"));
@@ -1614,7 +1787,24 @@ void update_measure_labels() {
     }
     if (needed == 0) return;
 
-    for (size_t i = 0; i < needed; i++) {
+    for (size_t i = rulers; i < needed; i++) {
+        const size_t e = i - rulers;
+        val el = children[(unsigned)i];
+        float wx, wy;
+        if (e < g_edge_measurements.size()) {
+            el.set("innerHTML", edge_label_html(g_edge_measurements[e]));
+            edge_label_anchor(g_edge_measurements[e], wx, wy);
+        } else {
+            el.set("innerHTML", edge_first_label_html(g_edge_first));
+            wx = (float)((g_edge_first.x0 + g_edge_first.x1) * 0.5);
+            wy = (float)((g_edge_first.y0 + g_edge_first.y1) * 0.5);
+        }
+        float sx, sy;
+        world_to_screen(wx, wy, sx, sy);
+        el["style"].set("left", std::to_string(sx) + "px");
+        el["style"].set("top", std::to_string(sy) + "px");
+    }
+    for (size_t i = 0; i < rulers; i++) {
         const Measurement m = i < g_measurements.size()
                                   ? g_measurements[i]
                                   : Measurement{g_measure_x0, g_measure_y0, g_measure_x1, g_measure_y1};
@@ -1680,6 +1870,94 @@ void draw_measure_line() {
     glUniform4f(g_loc_color, g_ink_color[0], g_ink_color[1], g_ink_color[2], 0.95f);
     glUniform1f(g_loc_use_hatch, 0.0f);
     glDrawArrays(GL_LINES, 0, (GLsizei)(verts.size() / 2));
+}
+
+GLuint g_edge_vbo = 0;
+
+// A picked edge, drawn three pixels wide (the line and one either side of
+// it): a 1 px line in the highlight color over a 1 px outline of the same
+// edge is easy to miss.
+void append_edge_verts(std::vector<float>& verts, const EdgeSegment& s) {
+    const double dx = s.x1 - s.x0, dy = s.y1 - s.y0;
+    const double len = std::hypot(dx, dy);
+    if (!(len > 0.0)) return;
+    const double nx = -dy / len / g_zoom, ny = dx / len / g_zoom;
+    for (int k = -1; k <= 1; k++) {
+        verts.insert(verts.end(), {(float)(s.x0 + k * nx), (float)(s.y0 + k * ny), (float)(s.x1 + k * nx),
+                                   (float)(s.y1 + k * ny)});
+    }
+}
+
+// The construction for an edge pair, faint: each edge extended to where the
+// two lines meet, and an arc there through the angle the label reports. Left
+// out when the lines meet far from both edges (nearly parallel ones), where
+// the extensions would cross the whole layout to show an arc nobody can see
+// next to the edges.
+void append_edge_construction(std::vector<float>& verts, const EdgeMeasurement& m, const EdgeGeometry& g) {
+    if (g.parallel) return;
+    const double max_ = (m.a.x0 + m.a.x1) * 0.5, may = (m.a.y0 + m.a.y1) * 0.5;
+    const double mbx = (m.b.x0 + m.b.x1) * 0.5, mby = (m.b.y0 + m.b.y1) * 0.5;
+    const double reach = std::max({std::hypot(m.a.x1 - m.a.x0, m.a.y1 - m.a.y0),
+                                   std::hypot(m.b.x1 - m.b.x0, m.b.y1 - m.b.y0), std::hypot(mbx - max_, mby - may)});
+    if (std::hypot((max_ + mbx) * 0.5 - g.ix, (may + mby) * 0.5 - g.iy) > 4.0 * reach) return;
+
+    // Each edge's nearer end to the intersection, joined to it; nothing to
+    // draw when the intersection is on the edge already.
+    for (const EdgeSegment* s : {&m.a, &m.b}) {
+        double cx, cy;
+        if (closest_on_segment(*s, g.ix, g.iy, cx, cy) * (double)g_zoom * (double)g_zoom < 1.0) continue;
+        verts.insert(verts.end(), {(float)g.ix, (float)g.iy, (float)cx, (float)cy});
+    }
+
+    // The arc, from the ray towards edge a's midpoint round to the one towards
+    // edge b's, the short way.
+    const double uax = max_ - g.ix, uay = may - g.iy, ubx = mbx - g.ix, uby = mby - g.iy;
+    if (!(std::hypot(uax, uay) > 0.0 && std::hypot(ubx, uby) > 0.0)) return;
+    const double start = std::atan2(uay, uax);
+    const double sweep = (uax * uby - uay * ubx >= 0.0 ? 1.0 : -1.0) * g.arc_deg * 3.14159265358979323846 / 180.0;
+    const double r = 28.0 / g_zoom;
+    constexpr int kSteps = 32;
+    for (int i = 0; i < kSteps; i++) {
+        const double t0 = start + sweep * i / kSteps, t1 = start + sweep * (i + 1) / kSteps;
+        verts.insert(verts.end(), {(float)(g.ix + r * std::cos(t0)), (float)(g.iy + r * std::sin(t0)),
+                                   (float)(g.ix + r * std::cos(t1)), (float)(g.iy + r * std::sin(t1))});
+    }
+}
+
+// Draws the edge measurements: the picked edges in the highlight color (and
+// the hovered one fainter), the construction faint in ink, and the closest
+// distance as a ruler. Same shader setup as draw_measure_line.
+void draw_edge_measurements() {
+    std::vector<float> edges, hover, construction, rulers;
+    for (const EdgeMeasurement& m : g_edge_measurements) {
+        append_edge_verts(edges, m.a);
+        append_edge_verts(edges, m.b);
+        const EdgeGeometry g = edge_geometry(m.a, m.b);
+        append_edge_construction(construction, m, g);
+        if (g.distance > 0.0) {
+            append_measure_verts(rulers, {(float)g.pax, (float)g.pay, (float)g.pbx, (float)g.pby});
+        }
+    }
+    if (g_edge_pending) append_edge_verts(edges, g_edge_first);
+    if (g_edge_mode && g_edge_hover_active) append_edge_verts(hover, g_edge_hover);
+    if (edges.empty() && hover.empty() && construction.empty() && rulers.empty()) return;
+
+    if (!g_edge_vbo) glGenBuffers(1, &g_edge_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_edge_vbo);
+    glEnableVertexAttribArray(g_loc_position);
+    glUniform1f(g_loc_use_hatch, 0.0f);
+    auto draw = [](const std::vector<float>& verts, const std::array<float, 3>& rgb, float alpha) {
+        if (verts.empty()) return;
+        buffer_data_tracked(GL_ARRAY_BUFFER, g_edge_vbo, (GLsizeiptr)(verts.size() * sizeof(float)), verts.data(),
+                            GL_DYNAMIC_DRAW);
+        glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
+        glUniform4f(g_loc_color, rgb[0], rgb[1], rgb[2], alpha);
+        glDrawArrays(GL_LINES, 0, (GLsizei)(verts.size() / 2));
+    };
+    draw(construction, g_ink_color, 0.5f);
+    draw(hover, g_highlight_color, 0.55f);
+    draw(edges, g_highlight_color, 1.0f);
+    draw(rulers, g_ink_color, 0.95f);
 }
 
 bool marker_item_visible(uint32_t item_id) {
@@ -3337,6 +3615,7 @@ bool draw_frame(double time, void* /*userData*/) {
     draw_cell_highlight();
     draw_selection();
     draw_measure_line();
+    draw_edge_measurements();
     draw_goto_flash(time);
     // The flash is the only thing here that changes without an input event, so
     // it -- and only it -- keeps the frames coming while it lasts.
@@ -5847,6 +6126,7 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
     // Rulers are anchored to the old file's geometry -- drop them rather than
     // leaving stale ones floating over the new design.
     g_measurements.clear();
+    clear_edge_state();
     g_measure_pending = false;
     g_snap_active = false;
     // The ports belong to the old file too; the new file's arrive through
@@ -6045,6 +6325,7 @@ void showLoadError(const std::string& message) {
     // With no layers draw_frame early-returns and can't take the ruler labels
     // down, so do it here directly.
     g_measurements.clear();
+    clear_edge_state();
     g_measure_pending = false;
     g_snap_active = false;
     update_measure_labels();
@@ -6457,6 +6738,7 @@ void setTheme(bool light) {
 // and every path where a new file replaces the geometry the rulers referred to.
 void clearMeasurements() {
     g_measurements.clear();
+    clear_edge_state();
     g_measure_pending = false;
     g_snap_active = false;
     // No DOM in headless (plain Node) runs -- same guard as everywhere else
@@ -6475,10 +6757,18 @@ void clearMeasurements() {
 // down are work you may well want to keep -- one key shouldn't do both. Returns
 // which of the two it did, so the caller can leave measure mode only on the
 // press that had nothing left to cancel.
+//
+// A first edge waiting for its second counts as a measurement being placed,
+// and the finished edge pairs are cleared along with the rulers.
 bool escapeMeasure() {
-    const bool cancelled_pending = g_measure_pending;
-    if (cancelled_pending) g_measure_pending = false;
-    else g_measurements.clear();
+    const bool cancelled_pending = g_measure_pending || g_edge_pending;
+    if (cancelled_pending) {
+        g_measure_pending = false;
+        g_edge_pending = false;
+    } else {
+        g_measurements.clear();
+        clear_edge_state();
+    }
     g_snap_active = false;
     if (g_gl_ready) {
         update_measure_labels();
@@ -6522,6 +6812,16 @@ void addMeasurement(float x0, float y0, float x1, float y1) {
     request_redraw();
 }
 
+// The crosshair cursor while either measuring tool is on, so the canvas
+// itself says a click there measures.
+void update_tool_cursor() {
+    if (!g_gl_ready) return;  // no DOM in headless (plain Node) runs
+    val canvas = dom_root().call<val>("getElementById", std::string("glCanvas"));
+    if (!canvas.isNull() && !canvas.isUndefined()) {
+        canvas["style"].set("cursor", std::string(g_measure_mode || g_edge_mode ? "crosshair" : "default"));
+    }
+}
+
 // Ruler on/off -- i.e. measure mode vs pan mode (the Pan | Measure row / M
 // key in viewer.js). While on, canvas clicks measure instead of pan (see
 // on_mousedown); wheel zoom still works. The crosshair cursor is the mode's
@@ -6543,11 +6843,104 @@ void setMeasureMode(bool on) {
             request_redraw();
         }
     }
-    if (!g_gl_ready) return;  // no DOM in headless (plain Node) runs
-    val canvas = dom_root().call<val>("getElementById", std::string("glCanvas"));
-    if (!canvas.isNull() && !canvas.isUndefined()) {
-        canvas["style"].set("cursor", std::string(on ? "crosshair" : "default"));
+    update_tool_cursor();
+}
+
+// ---- Edge measurements (Edges mode) ----------------------------------------
+// Edges mode leaves the mouse handling as Pan mode has it -- a drag pans, and
+// viewer.js tells a click from a drag -- so all this side keeps is the state
+// to draw. viewer.js finds the edge under the pointer and reports it here.
+
+// The edge a click would pick, drawn faintly so it can be aimed at; or none.
+void setEdgeHover(bool show, double x0, double y0, double x1, double y1) {
+    const bool was = g_edge_hover_active;
+    g_edge_hover_active = show;
+    if (show) g_edge_hover = {x0, y0, x1, y1};
+    if (show || was) request_redraw();
+}
+
+// A clicked edge: the first of a pair, or the second, which finishes it.
+// Returns whether it finished one. The same edge twice is ignored rather than
+// measured against itself.
+bool pickEdge(double x0, double y0, double x1, double y1) {
+    const EdgeSegment s{x0, y0, x1, y1};
+    bool finished = false;
+    if (!g_edge_pending) {
+        g_edge_first = s;
+        g_edge_pending = true;
+    } else {
+        const EdgeSegment& f = g_edge_first;
+        const bool same = (f.x0 == x0 && f.y0 == y0 && f.x1 == x1 && f.y1 == y1) ||
+                          (f.x0 == x1 && f.y0 == y1 && f.x1 == x0 && f.y1 == y0);
+        if (same) return false;
+        g_edge_measurements.push_back({g_edge_first, s});
+        g_edge_pending = false;
+        finished = true;
     }
+    if (g_gl_ready) {
+        update_measure_labels();
+        request_redraw();
+    }
+    return finished;
+}
+
+void setEdgeMode(bool on) {
+    g_edge_mode = on;
+    if (!on) {
+        g_edge_pending = false;
+        g_edge_hover_active = false;
+        if (g_gl_ready) {
+            update_measure_labels();
+            request_redraw();
+        }
+    }
+    update_tool_cursor();
+}
+
+int edgeMeasurementCount() {
+    return (int)g_edge_measurements.size();
+}
+
+// Every finished edge pair, with what its label says: the two edges, the
+// angle between them (the arc's, and folded to [0, 90]), whether they are
+// parallel, and the closest points and distance between them.
+val getEdgeMeasurements() {
+    val result = val::array();
+    int idx = 0;
+    for (const EdgeMeasurement& m : g_edge_measurements) {
+        const EdgeGeometry g = edge_geometry(m.a, m.b);
+        auto seg = [](const EdgeSegment& s) {
+            val o = val::object();
+            o.set("x0", s.x0);
+            o.set("y0", s.y0);
+            o.set("x1", s.x1);
+            o.set("y1", s.y1);
+            return o;
+        };
+        val obj = val::object();
+        obj.set("a", seg(m.a));
+        obj.set("b", seg(m.b));
+        obj.set("angle", g.parallel ? 0.0 : g.arc_deg);
+        obj.set("acuteAngle", g.acute_deg);
+        obj.set("parallel", g.parallel);
+        obj.set("distance", g.distance);
+        val closest = val::object();
+        closest.set("x0", g.pax);
+        closest.set("y0", g.pay);
+        closest.set("x1", g.pbx);
+        closest.set("y1", g.pby);
+        obj.set("closest", closest);
+        result.set(idx++, obj);
+    }
+    return result;
+}
+
+// Appends a finished edge pair, leaving a half-picked one alone (see
+// addMeasurement).
+void addEdgeMeasurement(double ax0, double ay0, double ax1, double ay1, double bx0, double by0, double bx1,
+                        double by1) {
+    g_edge_measurements.push_back({{ax0, ay0, ax1, ay1}, {bx0, by0, bx1, by1}});
+    request_redraw();
 }
 
 // Replaces all marker state with the flattened payload built by
@@ -6985,6 +7378,12 @@ EMSCRIPTEN_BINDINGS(gdstk_renderer_module) {
     function("measurementCount", &measurementCount);
     function("getMeasurements", &getMeasurements);
     function("addMeasurement", &addMeasurement);
+    function("setEdgeMode", &setEdgeMode);
+    function("setEdgeHover", &setEdgeHover);
+    function("pickEdge", &pickEdge);
+    function("edgeMeasurementCount", &edgeMeasurementCount);
+    function("getEdgeMeasurements", &getEdgeMeasurements);
+    function("addEdgeMeasurement", &addEdgeMeasurement);
     function("setMarkers", &setMarkers);
     function("clearMarkers", &clearMarkers);
     function("setMarkerCategoryVisible", &setMarkerCategoryVisible);

@@ -715,9 +715,18 @@ export function createViewer(mountTarget) {
             label: "Measure",
             title: "Click two points to measure between them. Snaps to nearby vertices and edges " +
                    "(Alt to place freely), Shift constrains to horizontal/vertical, Esc cancels."
+        },
+        {
+            id: "edges",
+            label: "Edges",
+            title: "Click two edges of the layout's shapes to see the angle between them and the closest " +
+                   "distance. Drag still pans. Esc cancels."
         }
     ];
     let currentMode = "pan";
+    // The world point the latest Edges-mode hover asked about, or null; see
+    // hoverEdge.
+    let edgeHoverAt = null;
     const modeButtons = new Map();
 
     // Built by hand instead of via gui.add(): lil-gui has no segmented-control
@@ -770,8 +779,10 @@ export function createViewer(mountTarget) {
         // Leaving measure mode drops a half-placed ruler but keeps the finished
         // ones (see setMeasureMode in renderer.cpp) -- so the row below has to be
         // re-read either way.
+        edgeHoverAt = null;
         modulePromise.then((Module) => {
             Module.setMeasureMode(id === "measure");
+            Module.setEdgeMode(id === "edges");
             refreshRulerRow(Module);
         });
     }
@@ -786,7 +797,7 @@ export function createViewer(mountTarget) {
     rulerRow.style.display = "none";
     const rulerName = document.createElement("div");
     rulerName.className = "lil-name";
-    rulerName.textContent = "Rulers";
+    rulerName.textContent = "Measurements";
     const rulerWidget = document.createElement("div");
     rulerWidget.className = "lil-widget mode-widget";
     const rulerClearBtn = document.createElement("button");
@@ -802,8 +813,13 @@ export function createViewer(mountTarget) {
     rulerRow.append(rulerName, rulerWidget);
     modeRow.after(rulerRow);
 
+    // Rulers and edge pairs together: the row clears both.
+    function annotationCount(Module) {
+        return Module.measurementCount() + Module.edgeMeasurementCount();
+    }
+
     function refreshRulerRow(Module) {
-        const count = Module.measurementCount();
+        const count = annotationCount(Module);
         rulerRow.style.display = count > 0 ? "" : "none";
         rulerClearBtn.textContent = `Clear ${count}`;
     }
@@ -2862,6 +2878,9 @@ export function createViewer(mountTarget) {
     // How close to a shape's edge a click counts as on it, so a hairline wire
     // can be picked without zooming in until it is wide. CSS pixels.
     const PICK_TOLERANCE_PX = 3;
+    // How far from an edge, in screen pixels, a click in Edges mode still
+    // picks it. Wider than a shape pick: you aim at a 1 px line.
+    const EDGE_PICK_PX = 8;
     // Shapes returned per layout per click, nearest outline first. Deeper than anyone
     // steps through by clicking; it bounds what one click copies back.
     const MAX_PICK_HITS = 64;
@@ -2986,11 +3005,14 @@ export function createViewer(mountTarget) {
     // ones. Layers that are not drawn -- hidden, or in a layout crossfaded
     // fully out -- are skipped, and labels are only looked for while the
     // Text toggle draws them, at the zoom they are drawn at.
-    async function shapesAt(Module, x, y) {
+    //
+    // `tolerancePx` widens the reach, and `labels: false` leaves labels out,
+    // for the edge picker.
+    async function shapesAt(Module, x, y, { tolerancePx = PICK_TOLERANCE_PX, labels = true } = {}) {
         const stack = Module.getLayerStack();
         const zoom = Module.getCamera().zoom;
-        const tolerance = PICK_TOLERANCE_PX / zoom;
-        const labelPx = actions.showText ? 1 / zoom : 0;
+        const tolerance = tolerancePx / zoom;
+        const labelPx = labels && actions.showText ? 1 / zoom : 0;
         const asks = slots.filter((slot) => slot.loaded && slot.source).map(async (slot) => {
             const ranks = [];
             stack.forEach((entry, rank) => {
@@ -3119,6 +3141,87 @@ export function createViewer(mountTarget) {
             count,
             unit
         };
+    }
+
+    // A pointer event's position in world coordinates, with the camera it was
+    // read under.
+    function canvasToWorld(event) {
+        const rect = glCanvas.getBoundingClientRect();
+        const camera = resolvedModule.getCamera();
+        const x = camera.panX + (event.clientX - rect.left - glCanvas.clientWidth / 2) / camera.zoom;
+        const y = camera.panY + (glCanvas.clientHeight / 2 - (event.clientY - rect.top)) / camera.zoom;
+        return { x, y, camera };
+    }
+
+    // The polygon edge nearest a world point, within EDGE_PICK_PX on screen,
+    // as {x0, y0, x1, y1}; or null. Exact: the inspect Worker hands back each
+    // shape's outline in the file's own coordinates, not what the screen shows.
+    async function edgeAt(Module, x, y) {
+        const zoom = Module.getCamera().zoom;
+        const hits = await shapesAt(Module, x, y, { tolerancePx: EDGE_PICK_PX, labels: false });
+        let best = null;
+        let bestDist2 = (EDGE_PICK_PX / zoom) ** 2;
+        for (const hit of hits) {
+            if (hit.kind === "label") continue;
+            const pts = hit.points;
+            const n = pts.length / 2;
+            for (let k = 0; k < n; k++) {
+                const m = k + 1 === n ? 0 : k + 1;
+                const x0 = pts[2 * k], y0 = pts[2 * k + 1], x1 = pts[2 * m], y1 = pts[2 * m + 1];
+                const dx = x1 - x0, dy = y1 - y0;
+                const len2 = dx * dx + dy * dy;
+                if (!(len2 > 0)) continue;
+                const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len2));
+                const d2 = (x - (x0 + t * dx)) ** 2 + (y - (y0 + t * dy)) ** 2;
+                if (d2 < bestDist2) {
+                    bestDist2 = d2;
+                    best = { x0, y0, x1, y1 };
+                }
+            }
+        }
+        return best;
+    }
+
+    // Hover in Edges mode: at most one query in flight, and only the latest
+    // position is asked about once it lands, so a fast pointer never queues up
+    // a backlog of stale answers.
+    let edgeHoverBusy = false;
+    function hoverEdge(x, y) {
+        edgeHoverAt = { x, y };
+        if (edgeHoverBusy) return;
+        edgeHoverBusy = true;
+        const ask = edgeHoverAt;
+        modulePromise.then(async (Module) => {
+            try {
+                const edge = await edgeAt(Module, ask.x, ask.y);
+                if (currentMode !== "edges" || edgeHoverAt === null) return;
+                if (edge) Module.setEdgeHover(true, edge.x0, edge.y0, edge.x1, edge.y1);
+                else Module.setEdgeHover(false, 0, 0, 0, 0);
+            } catch {
+                // A failed hover says nothing; a click reports the failure.
+            } finally {
+                edgeHoverBusy = false;
+                if (edgeHoverAt && edgeHoverAt !== ask && currentMode === "edges") {
+                    hoverEdge(edgeHoverAt.x, edgeHoverAt.y);
+                }
+            }
+        });
+    }
+
+    // A click in Edges mode: picks the edge under it as the first or second
+    // of a pair. A click away from every edge does nothing.
+    async function pickEdgeAt(x, y) {
+        const Module = await modulePromise;
+        const slow = setTimeout(() => showCopyToast("Reading the layout to find edges..."), 250);
+        let edge;
+        try {
+            edge = await edgeAt(Module, x, y);
+        } finally {
+            clearTimeout(slow);
+        }
+        if (!edge || currentMode !== "edges") return;
+        Module.pickEdge(edge.x0, edge.y0, edge.x1, edge.y1);
+        refreshRulerRow(Module);
     }
 
     // Picks the `index`-th shape (wrapping) under a world point, outlines it
@@ -3446,7 +3549,7 @@ export function createViewer(mountTarget) {
         glCanvas.addEventListener("pointerdown", (event) => {
             pointersDown++;
             press = null;
-            if (pointersDown > 1 || event.button !== 0 || currentMode !== "pan" || !resolvedModule) return;
+            if (pointersDown > 1 || event.button !== 0 || currentMode === "measure" || !resolvedModule) return;
             press = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
         }, { signal: disposeSignal });
         glCanvas.addEventListener("pointermove", (event) => {
@@ -3461,11 +3564,15 @@ export function createViewer(mountTarget) {
             const clicked = event.type === "pointerup" && !press.moved &&
                 Math.hypot(event.clientX - press.x, event.clientY - press.y) <= CLICK_SLOP_PX;
             press = null;
-            if (!clicked || currentMode !== "pan") return;
-            const rect = glCanvas.getBoundingClientRect();
-            const camera = resolvedModule.getCamera();
-            const x = camera.panX + (event.clientX - rect.left - glCanvas.clientWidth / 2) / camera.zoom;
-            const y = camera.panY + (glCanvas.clientHeight / 2 - (event.clientY - rect.top)) / camera.zoom;
+            if (!clicked || currentMode === "measure") return;
+            const { x, y, camera } = canvasToWorld(event);
+            if (currentMode === "edges") {
+                pickEdgeAt(x, y).catch((err) => {
+                    fail("[GDS] finding the clicked edge failed:", err);
+                    showCopyToast(`Couldn't read this layout's edges: ${err.message || err}`);
+                });
+                return;
+            }
             // The same spot again steps down to the next shape there. Compared
             // in screen pixels at an unchanged zoom, so a click that panned by a
             // pixel or two on the way still counts as the same spot.
@@ -3478,6 +3585,18 @@ export function createViewer(mountTarget) {
             });
         };
         window.addEventListener("pointerup", release, { signal: disposeSignal });
+        // Edges mode shows the edge a click would pick as the pointer moves.
+        // No button down: a drag is a pan.
+        glCanvas.addEventListener("pointermove", (event) => {
+            if (currentMode !== "edges" || event.buttons !== 0 || !resolvedModule) return;
+            const { x, y } = canvasToWorld(event);
+            hoverEdge(x, y);
+        }, { signal: disposeSignal });
+        glCanvas.addEventListener("pointerleave", () => {
+            if (currentMode !== "edges" || !resolvedModule) return;
+            edgeHoverAt = null;
+            resolvedModule.setEdgeHover(false, 0, 0, 0, 0);
+        }, { signal: disposeSignal });
         window.addEventListener("pointercancel", release, { signal: disposeSignal });
     }
 
@@ -3546,7 +3665,7 @@ export function createViewer(mountTarget) {
             // a cell shown as the top to the file's own top cells.
             const selected = hierarchySelectedPath !== null || selection !== null;
             modulePromise.then((Module) => {
-                const idle = currentMode === "pan" && Module.measurementCount() === 0 && !selected;
+                const idle = currentMode === "pan" && annotationCount(Module) === 0 && !selected;
                 if (!Module.escapeMeasure()) setMode("pan");
                 refreshRulerRow(Module);
                 if (idle) resetTopCells();
@@ -3612,7 +3731,7 @@ export function createViewer(mountTarget) {
         { keys: "]", label: "Next marker", action: "nextMarker" }
     ];
     const FIXED_SHORTCUTS = [
-        { keys: "Esc", label: "Close a menu, cancel a ruler being placed, then clear the rulers and the selection" },
+        { keys: "Esc", label: "Close a menu, cancel a ruler or edge pair being placed, then clear the measurements and the selection" },
         { keys: "Up / Down", label: "In Find: move through the results" },
         { keys: "Enter", label: "In Find: go to the highlighted result" },
         { keys: "Alt", label: "While measuring: place a point without snapping" },
@@ -5133,6 +5252,14 @@ export function createViewer(mountTarget) {
         clearMeasurements: () =>
             modulePromise.then((Module) => {
                 Module.clearMeasurements();
+                refreshRulerRow(Module);
+            }),
+        // Edge pairs (Edges mode), the same way: read them with the angle and
+        // closest distance their labels show, or add finished ones.
+        getEdgeMeasurements: () => modulePromise.then((Module) => Module.getEdgeMeasurements()),
+        addEdgeMeasurement: (a, b) =>
+            modulePromise.then((Module) => {
+                Module.addEdgeMeasurement(a.x0, a.y0, a.x1, a.y1, b.x0, b.y0, b.x1, b.y1);
                 refreshRulerRow(Module);
             }),
         // ---- Comparison ----
