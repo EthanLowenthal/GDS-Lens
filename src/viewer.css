@@ -514,6 +514,62 @@
         /* Reopens the panel after it's been hidden; sits where the panel's own
            header was. Hidden while the panel is open, and while there's no
            tree to reopen (viewer.js adds .hidden for that). */
+        /* The schematic: bottom right, over the canvas and under the panel's
+           menus. Nodes and lines are SVG, drawn by renderSchematic. Text is in
+           the panel's UI font; port names in monospace, as they are in code. */
+        #schematicPanel { position: absolute; right: 8px; bottom: 36px; z-index: 26;
+                          width: min(560px, calc(100% - 16px)); height: min(360px, 60%);
+                          box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden;
+                          background: var(--panel-bg); border: 1px solid var(--border-strong); border-radius: 6px;
+                          box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+                          font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px;
+                          color: var(--panel-fg); }
+        #schematicPanel.expanded { width: calc(100% - 16px); height: calc(100% - 52px); bottom: 36px; }
+        #schematicPanel.hidden { display: none; }
+        #schematicHeader { display: flex; align-items: center; gap: 6px; flex: none; padding: 5px 6px 5px 10px;
+                           border-bottom: 1px solid var(--border); background: var(--panel-title-bg); }
+        #schematicTitle { font-weight: 600; font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+                          white-space: nowrap; }
+        #schematicNote { flex: 1; color: var(--fg-faint); overflow: hidden; text-overflow: ellipsis;
+                         white-space: nowrap; }
+        #schematicHeader .sch-tool { background: var(--panel-widget); border: 0; border-radius: 3px; font: inherit;
+                                     color: inherit; cursor: pointer; padding: 2px 8px; }
+        #schematicHeader .sch-tool:hover { background: var(--panel-widget-hover); }
+        #schematicHeader .sch-tool.icon-only { background: none; opacity: 0.7; padding: 2px 4px; }
+        #schematicHeader .sch-tool.icon-only:hover { opacity: 1; }
+        #schematicFooter { display: flex; align-items: center; gap: 12px; flex: none; padding: 4px 10px;
+                           border-top: 1px solid var(--border); color: var(--fg-faint); font-size: 10px; }
+        #schematicLegend { display: flex; gap: 10px; }
+        #schematicLegend .sch-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+        #schematicLegend .sch-legend-dot { width: 7px; height: 7px; border-radius: 50%; }
+        #schematicHint { margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #schematicSvg { flex: 1; width: 100%; min-height: 0; display: block; cursor: grab; user-select: none; }
+        #schematicSvg.panning { cursor: grabbing; }
+        #schematicSvg .sch-grid-dot { fill: var(--border-strong); opacity: 0.55; }
+        #schematicSvg text { pointer-events: none; dominant-baseline: central; text-anchor: middle; }
+        #schematicSvg .sch-node { cursor: pointer; }
+        #schematicSvg .sch-node .sch-shape { fill: var(--panel-widget); stroke: var(--border-strong); stroke-width: 1;
+                                             transition: stroke 0.12s, fill 0.12s; }
+        #schematicSvg .sch-node:hover .sch-shape,
+        #schematicSvg .sch-node.hot .sch-shape { stroke: var(--accent); fill: var(--panel-widget-hover); }
+        #schematicSvg .sch-node.sch-selected .sch-shape { stroke: var(--accent); stroke-width: 2; }
+        #schematicSvg .sch-label { fill: var(--panel-fg); font-size: 11px; font-weight: 600; }
+        #schematicSvg .sch-sub { fill: var(--fg-faint); font-size: 9px; }
+        #schematicSvg .sch-port-name { fill: var(--fg-dim); font-family: ui-monospace, Menlo, monospace; font-size: 8.5px; }
+        #schematicSvg .sch-pin { cursor: default; }
+        #schematicSvg .sch-pin .sch-shape { fill: var(--panel-bg); stroke: var(--port); stroke-width: 1.25; }
+        #schematicSvg .sch-pin-label { fill: var(--panel-fg); font-family: ui-monospace, Menlo, monospace; font-size: 9.5px; }
+        #schematicSvg .sch-stub { stroke-width: 1.6; stroke-linecap: round; }
+        #schematicSvg .sch-port { fill: var(--port); stroke: none; }
+        #schematicSvg .sch-port.open { fill: var(--panel-bg); stroke: var(--port); stroke-width: 1.4; }
+        #schematicSvg .sch-edge { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round;
+                                  opacity: 0.85; transition: stroke-width 0.12s, opacity 0.12s; }
+        #schematicSvg .sch-edge-hit { fill: none; stroke: transparent; stroke-width: 10; cursor: pointer; }
+        #schematicSvg .sch-link.hot .sch-edge,
+        #schematicSvg .sch-link.lit .sch-edge { stroke-width: 2.8; opacity: 1; }
+        #schematicSvg .sch-link.picked .sch-edge { stroke-width: 3; opacity: 1; }
+        #schematicSvg:has(.sch-link.hot) .sch-link:not(.hot) .sch-edge,
+        #schematicSvg:has(.sch-node:hover) .sch-link:not(.lit) .sch-edge { opacity: 0.3; }
         #hierarchyShowBtn { position: absolute; top: 8px; left: 8px; z-index: 27; font-family: monospace;
                             font-size: 10px; background: var(--surface); color: var(--fg-dim);
                             border: 1px solid var(--border-strong); border-radius: 3px; padding: 2px 8px;
