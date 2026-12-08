@@ -9,6 +9,8 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-15
+
 ### Added
 
 - A **Connections** folder lists how the top cell's placements connect,
