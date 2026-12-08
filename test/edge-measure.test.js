@@ -1,4 +1,4 @@
-// Tests for Edges mode: a click near an edge of a shape picks that exact
+// Tests for Angle mode: a click near an edge of a shape picks that exact
 // edge (from the inspect Worker's outlines, see edgeAt in viewer.js), two
 // picked edges make a pair, and the pair reports the angle between the edges
 // and the closest distance between them (see edge_geometry in renderer.cpp).
@@ -20,7 +20,7 @@ const skip = !defaultVariant || !chromium
 const close = (actual, expected, what) =>
     assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, expected ${expected}`);
 
-// Opens sample_layout.gds in Edges mode and hands `fn` a click(point, nudge)
+// Opens sample_layout.gds in Angle mode and hands `fn` a click(point, nudge)
 // that clicks `nudge` pixels off a world point, and edges(), the pairs.
 async function withEdgesMode(fn) {
     await withPayload(defaultVariant, async (page, port) => {
@@ -60,7 +60,7 @@ async function withEdgesMode(fn) {
 
         await page.evaluate(() => {
             const root = document.querySelector("gds-lens").shadowRoot;
-            const button = [...root.querySelectorAll(".mode-row button")].find((b) => b.textContent === "Edges");
+            const button = [...root.querySelectorAll(".mode-row button")].find((b) => b.textContent === "Angle");
             button.click();
         });
         await fn({ page, click, edges, waitForPairs });

@@ -66,8 +66,8 @@ a streaming WebAssembly compile — see
 - **Browses DRC and LVS markers**. The viewer reads `.lyrdb` report databases
   and ASCII DRC results.
 - **Navigates hierarchy**. You can search cells and labels, and measure
-  distances.
-- **Measures between edges**. In Edges mode, click two edges of the
+  distances in Distance mode.
+- **Measures angles between edges**. In Angle mode, click two edges of the
   layout's shapes. The viewer shows the angle between them, with an arc
   where their lines meet, and the closest distance between the two edges.
   The edges come from the file's own coordinates, so the angle is exact
@@ -143,7 +143,7 @@ The element exposes the following members:
 | `getMeasurements()` | `Promise<{x0,y0,x1,y1}[]>` | Every ruler on screen, in micron endpoints. |
 | `addMeasurement(x0, y0, x1, y1)` | `Promise<void>` | Places a finished ruler without disturbing measure mode. |
 | `clearMeasurements()` | `Promise<void>` | Removes every ruler and edge pair. Neither survives a reload. |
-| `getEdgeMeasurements()` | `Promise<EdgeMeasurement[]>` | Every edge pair from Edges mode: the two edges, the angle between them, and the closest distance and points. |
+| `getEdgeMeasurements()` | `Promise<EdgeMeasurement[]>` | Every edge pair from Angle mode: the two edges, the angle between them, and the closest distance and points. |
 | `addEdgeMeasurement(a, b)` | `Promise<void>` | Places a finished edge pair; `a` and `b` are `{x0,y0,x1,y1}` edges in µm. |
 | `unload(slot?)` | `Promise<void>` | Drops the second layout, leaving a single-layout viewer. |
 | `setBlend(t)` | `Promise<void>` | Crossfades two loaded layouts: `0` shows only A, `1` only B, between overlays them. |
@@ -188,7 +188,7 @@ they go to the one under the mouse.
 | Key | Action |
 |---|---|
 | `[` / `]` | Previous / next marker in the selected marker's category. |
-| `m` | Toggle measure mode. Click two points to place a ruler. |
+| `m` | Toggle Distance mode. Click two points to place a ruler. |
 | `Esc` | Abandon a ruler being placed; with none in progress, clear the finished ones and return to pan mode. Also closes the coordinate menu, and clears the selected shape and hierarchy row. With none of that to do, go back from a cell shown as the top cell to the full layout. |
 | `h` | Show or hide the cell hierarchy. |
 | `/` | Focus the cell filter box. |

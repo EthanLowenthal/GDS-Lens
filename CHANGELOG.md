@@ -11,7 +11,7 @@ version. Before that, `0.x` releases changed it freely.
 
 ### Added
 
-- Edges mode, next to Pan and Measure. Click two edges of the layout's
+- Angle mode, next to Pan and Distance. Click two edges of the layout's
   shapes to see the angle between them and the closest distance between the
   two edges. The edge under the pointer is highlighted before you click, the
   edges come from the file's own coordinates, and an arc marks the angle
@@ -22,6 +22,9 @@ version. Before that, `0.x` releases changed it freely.
 
 ### Changed
 
+- Measure mode is now called Distance mode, to sit beside Angle mode. `M`
+  still switches to it, and `toggleMeasure` and the measurement methods keep
+  their names.
 - Layouts load in far less memory, so much larger ones open. The engine now
   stores each shape as integer database units as it reads it, instead of
   keeping every shape as a library object and then flattening a second copy of

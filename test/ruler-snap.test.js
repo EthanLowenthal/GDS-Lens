@@ -1,4 +1,4 @@
-// Tests for the ruler's snap: in measure mode a click a few pixels off a
+// Tests for the ruler's snap: in distance mode a click a few pixels off a
 // corner lands exactly on it (see pick_snap_at in renderer.cpp).
 //
 // The snap reads a canvas-sized pick buffer that is drawn once and then reused
@@ -20,7 +20,7 @@ const skip = !defaultVariant || !chromium
     ? "no built payload, or playwright's chromium is missing"
     : false;
 
-// Opens sample_layout.gds in measure mode and hands `fn` a click(corner,
+// Opens sample_layout.gds in distance mode and hands `fn` a click(corner,
 // nudge) that clicks `nudge` pixels off a world point under the camera as it
 // is at the time of the click.
 async function withMeasureMode(fn) {

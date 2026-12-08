@@ -552,7 +552,7 @@ export function createViewer(mountTarget) {
 
     // A touch-only device: coarse pointer *and* no hover, so a touchscreen
     // laptop (coarse pointer, but a mouse too) is not one. Two things follow
-    // from it -- the panel starts collapsed, and measure mode is withheld --
+    // from it -- the panel starts collapsed, and distance mode is withheld --
     // and both are about the same thing: what a fingertip can do, and how much
     // room there is to do it in.
     const touchOnly = typeof window.matchMedia === "function"
@@ -700,10 +700,10 @@ export function createViewer(mountTarget) {
     // larger window.
     if (touchOnly) gui.close();
 
-    // ---- Interaction mode (Pan / Measure) ----
+    // ---- Interaction mode (Pan / Distance / Angle) ----
     // The canvas can only do one thing with a click, so the two are exclusive
     // modes rather than an "on top of panning" toggle: in Pan mode a drag moves
-    // the view, in Measure mode clicks place the ruler's two ends (see
+    // the view, in Distance mode clicks place the ruler's two ends (see
     // on_mousedown in renderer.cpp) and dragging does nothing. Rendered as a
     // segmented pair of buttons -- a checkbox would say "measure is an extra",
     // which is exactly the wrong mental model. Wasm only needs the boolean; the
@@ -712,19 +712,19 @@ export function createViewer(mountTarget) {
         { id: "pan", label: "Pan", title: "Drag to pan the view, wheel to zoom, click a shape to inspect it" },
         {
             id: "measure",
-            label: "Measure",
+            label: "Distance",
             title: "Click two points to measure between them. Snaps to nearby vertices and edges " +
                    "(Alt to place freely), Shift constrains to horizontal/vertical, Esc cancels."
         },
         {
             id: "edges",
-            label: "Edges",
+            label: "Angle",
             title: "Click two edges of the layout's shapes to see the angle between them and the closest " +
                    "distance. Drag still pans. Esc cancels."
         }
     ];
     let currentMode = "pan";
-    // The world point the latest Edges-mode hover asked about, or null; see
+    // The world point the latest Angle-mode hover asked about, or null; see
     // hoverEdge.
     let edgeHoverAt = null;
     const modeButtons = new Map();
@@ -776,7 +776,7 @@ export function createViewer(mountTarget) {
         for (const [modeId, btn] of modeButtons) {
             btn.classList.toggle("mode-active", modeId === id);
         }
-        // Leaving measure mode drops a half-placed ruler but keeps the finished
+        // Leaving distance mode drops a half-placed ruler but keeps the finished
         // ones (see setMeasureMode in renderer.cpp) -- so the row below has to be
         // re-read either way.
         edgeHoverAt = null;
@@ -927,7 +927,7 @@ export function createViewer(mountTarget) {
             return { zoom: newZoom, panX: worldX - dx / newZoom, panY: worldY - dy / newZoom };
         }
 
-        // Measure mode places its ruler by tapping, which arrives as the
+        // Distance mode places its ruler by tapping, which arrives as the
         // compatibility mouse events renderer.cpp already handles, so the
         // gesture is left alone while it is on.
         const touchIdle = () => currentMode === "measure" || !resolvedModule;
@@ -1375,7 +1375,7 @@ export function createViewer(mountTarget) {
 
     // The two hand-built rows at the top of the Layers folder: a live filter box
     // and All | None | Invert. Both are built by hand for the same reason the
-    // Pan | Measure row is -- lil-gui has neither a live-updating text field (its
+    // Pan | Distance | Angle row is -- lil-gui has neither a live-updating text field (its
     // string controller only reports on Enter/blur, which is useless for a filter)
     // nor a segmented control -- and both reuse its row classes so they pick up the
     // panel's metrics and theme for free.
@@ -2878,7 +2878,7 @@ export function createViewer(mountTarget) {
     // How close to a shape's edge a click counts as on it, so a hairline wire
     // can be picked without zooming in until it is wide. CSS pixels.
     const PICK_TOLERANCE_PX = 3;
-    // How far from an edge, in screen pixels, a click in Edges mode still
+    // How far from an edge, in screen pixels, a click in Angle mode still
     // picks it. Wider than a shape pick: you aim at a 1 px line.
     const EDGE_PICK_PX = 8;
     // Shapes returned per layout per click, nearest outline first. Deeper than anyone
@@ -3182,7 +3182,7 @@ export function createViewer(mountTarget) {
         return best;
     }
 
-    // Hover in Edges mode: at most one query in flight, and only the latest
+    // Hover in Angle mode: at most one query in flight, and only the latest
     // position is asked about once it lands, so a fast pointer never queues up
     // a backlog of stale answers.
     let edgeHoverBusy = false;
@@ -3208,7 +3208,7 @@ export function createViewer(mountTarget) {
         });
     }
 
-    // A click in Edges mode: picks the edge under it as the first or second
+    // A click in Angle mode: picks the edge under it as the first or second
     // of a pair. A click away from every edge does nothing.
     async function pickEdgeAt(x, y) {
         const Module = await modulePromise;
@@ -3585,7 +3585,7 @@ export function createViewer(mountTarget) {
             });
         };
         window.addEventListener("pointerup", release, { signal: disposeSignal });
-        // Edges mode shows the edge a click would pick as the pointer moves.
+        // Angle mode shows the edge a click would pick as the pointer moves.
         // No button down: a drag is a pan.
         glCanvas.addEventListener("pointermove", (event) => {
             if (currentMode !== "edges" || event.buttons !== 0 || !resolvedModule) return;
@@ -3705,7 +3705,7 @@ export function createViewer(mountTarget) {
             // it does in a file tree.
             case "focusFind": focusFindBox(); break;
             // Mode switching from the keyboard, since measuring is a two-hand job
-            // (click, click, then back to panning): M enters measure mode, Escape
+            // (click, click, then back to panning): M enters distance mode, Escape
             // always lands back in pan mode and drops the ruler.
             case "toggleMeasure": setMode(currentMode === "measure" ? "pan" : "measure"); break;
             case "previousMarker": stepMarker(-1); break;
@@ -3726,7 +3726,7 @@ export function createViewer(mountTarget) {
     const BUILT_IN_SHORTCUTS = [
         { keys: "H", label: "Show or hide the cell hierarchy", action: "toggleHierarchy" },
         { keys: "/", label: "Find a cell or label", action: "focusFind" },
-        { keys: "M", label: "Switch between Pan and Measure", action: "toggleMeasure" },
+        { keys: "M", label: "Switch between Pan and Distance", action: "toggleMeasure" },
         { keys: "[", label: "Previous marker", action: "previousMarker" },
         { keys: "]", label: "Next marker", action: "nextMarker" }
     ];
@@ -5242,7 +5242,7 @@ export function createViewer(mountTarget) {
             }),
         // Rulers, for an embedder that wants to place or read them itself --
         // annotating a review, say. addMeasurement appends a finished ruler;
-        // see renderer.cpp for why it never disturbs measure mode or a ruler
+        // see renderer.cpp for why it never disturbs distance mode or a ruler
         // the user is part-way through placing.
         getMeasurements: () => modulePromise.then((Module) => Module.getMeasurements()),
         addMeasurement: (x0, y0, x1, y1) =>
@@ -5255,7 +5255,7 @@ export function createViewer(mountTarget) {
                 Module.clearMeasurements();
                 refreshRulerRow(Module);
             }),
-        // Edge pairs (Edges mode), the same way: read them with the angle and
+        // Edge pairs (Angle mode), the same way: read them with the angle and
         // closest distance their labels show, or add finished ones.
         getEdgeMeasurements: () => modulePromise.then((Module) => Module.getEdgeMeasurements()),
         addEdgeMeasurement: (a, b) =>

@@ -80,7 +80,7 @@ export interface Measurement {
     y1: number;
 }
 
-/** One edge pair placed in Edges mode, in µm. */
+/** One edge pair placed in Angle mode, in µm. */
 export interface EdgeMeasurement {
     /** The two edges, as picked. */
     a: Measurement;
@@ -114,7 +114,7 @@ export interface TopCellInfo {
 /**
  * What a rebindable key does, for `runAction()`. By default the viewer binds
  * these itself: `toggleHierarchy` to H, `focusFind` to /, `toggleMeasure`
- * (between Pan and Measure) to M, `previousMarker` and `nextMarker` to [ and
+ * (between Pan and Distance) to M, `previousMarker` and `nextMarker` to [ and
  * ]. `showShortcuts` opens the Keyboard Shortcuts dialog and has no key of
  * its own.
  */
@@ -334,7 +334,7 @@ export interface ViewerSurface {
     getLayers(): Promise<LayerInfo[]>;
     setLayerVisible(layer: number, datatype: number, visible: boolean): Promise<void>;
     getMeasurements(): Promise<Measurement[]>;
-    /** Appends a finished ruler without disturbing measure mode or a ruler already mid-placement. */
+    /** Appends a finished ruler without disturbing distance mode or a ruler already mid-placement. */
     addMeasurement(x0: number, y0: number, x1: number, y1: number): Promise<void>;
     /**
      * Removes every ruler and edge pair. Neither survives a load into either

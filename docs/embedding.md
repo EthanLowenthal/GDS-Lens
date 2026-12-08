@@ -204,7 +204,7 @@ it, so a thin wire can be picked without zooming in.
 
 Clicking the same spot again, without zooming, selects the next shape under it,
 and wraps around after the last. Clicking empty space, `Esc`, or the card's ✕
-clears the selection. In Measure mode, clicks place rulers as before.
+clears the selection. In Distance mode, clicks place rulers as before.
 
 #### Text labels
 
@@ -353,7 +353,7 @@ of that.
 ### Keyboard shortcuts
 
 By default the viewer handles its own keys: H shows or hides the hierarchy, /
-opens Find, M switches between Pan and Measure, and [ and ] step through
+opens Find, M switches between Pan and Distance, and [ and ] step through
 markers. The Keyboard Shortcuts button in the Display folder lists them.
 
 A host that implements `shortcuts()` takes these five keys over. The viewer

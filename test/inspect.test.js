@@ -194,7 +194,7 @@ test("a hidden layer is passed over", { skip }, async () => {
     });
 });
 
-test("Measure mode places rulers and selects nothing", { skip }, async () => {
+test("Distance mode places rulers and selects nothing", { skip }, async () => {
     await withViewer(async (page) => {
         await page.keyboard.press("m");
         await clickAt(page, 15, 15);
