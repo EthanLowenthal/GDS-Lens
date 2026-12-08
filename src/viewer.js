@@ -4,7 +4,8 @@ import { describeLoadFailure, describeDecodeFailure } from "./load-errors.js";
 import { decodeLayoutBytes, looksGzipped } from "./layout-bytes.js";
 import { propertyRows, oneLine } from "./property-format.js";
 import { scanGdsTags, planShards, shardCount, mergeShardResults, packTag } from "./parse-split.js";
-import { parseNetlist, instanceLabels, connectivityEdges, endLabel } from "./connectivity.js";
+import { parseNetlist, instanceLabels, connectivityEdges, endLabel, shortCellName } from "./connectivity.js";
+import { layoutSchematic, portColor } from "./schematic.js";
 // Resolved by the build to engine-source.js (the served payloads) or
 // engine-source.esm.js (the bundled module). A bare specifier because
 // esbuild's alias only rewrites those, not relative paths.
@@ -2736,7 +2737,15 @@ export function createViewer(mountTarget) {
         const tops = ((hierarchy && hierarchy.roots) || [])
             .map((index) => ({ cell: cells[index], net: cells[index] && parseNetlist(cells[index].netlist) }))
             .filter((top) => top.net);
-        if (tops.length === 0) return;
+        if (tops.length === 0) {
+            closeSchematic();
+            schematicSource = null;
+            return;
+        }
+        // The schematic draws the first top cell with connectivity; the
+        // panel, if open, follows the new load.
+        schematicSource = { net: tops[0].net, cells, name: tops[0].cell.name };
+        if (schematicOpen()) renderSchematic();
         const rows = [];
         let open = 0;
         for (const { cell, net } of tops) {
@@ -2779,6 +2788,12 @@ export function createViewer(mountTarget) {
             "meet. Straights, bends and tapers between two parts are folded into one row" +
             (open ? `; ${open} port${open === 1 ? "" : "s"} meet nothing` : "");
         connectionsFolder.close();
+        const schematicRow = connectionsFolder.add({ schematic: () => {
+            if (schematicOpen()) closeSchematic();
+            else openSchematic();
+        } }, "schematic").name("Show schematic");
+        schematicRow.domElement.title = `Draw ${tops[0].cell.name} as a schematic: a box per component, ` +
+            "a line per connection";
         for (const row of rows.slice(0, MAX_CONNECTION_ROWS)) {
             if (row.inert) {
                 connectionsFolder.add({ n: () => {} }, "n").name(row.text).domElement.classList.add("marker-more-row");
@@ -2797,6 +2812,299 @@ export function createViewer(mountTarget) {
             connectionsFolder.add({ m: () => {} }, "m").name(`… ${rows.length - MAX_CONNECTION_ROWS} more`)
                 .domElement.classList.add("marker-more-row");
         }
+    }
+
+    // ---- Schematic panel ----
+    // The top cell's connectivity drawn (see schematic.js): hovering a box
+    // outlines its placement on the canvas, clicking selects it there,
+    // double-clicking opens its cell as the top, and a placement selected on
+    // the canvas marks its box here.
+    let schematicSource = null;
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const schematicPanel = els.schematicPanel;
+    const schematicSvg = els.schematicSvg;
+    els.schematicHide?.addEventListener("click", () => closeSchematic());
+    els.schematicFit?.addEventListener("click", () => fitSchematic());
+    els.schematicExpand?.addEventListener("click", () => {
+        const expanded = schematicPanel.classList.toggle("expanded");
+        els.schematicExpand.setAttribute("aria-pressed", String(expanded));
+        els.schematicExpand.textContent = expanded ? "Shrink" : "Expand";
+        els.schematicExpand.title = expanded ? "Make the panel smaller" : "Make the panel larger";
+        fitSchematic();
+    });
+
+    // The schematic's own camera: the laid-out extent it was fitted to, and
+    // the viewBox shown now, changed by the wheel and by dragging.
+    let schematicExtent = null;
+    let schematicView = null;
+    // A small layout is drawn at most this much larger than its SVG units, so
+    // two boxes do not fill the panel.
+    const SCHEMATIC_MAX_SCALE = 1.4;
+
+    function setSchematicView(view) {
+        schematicView = view;
+        schematicSvg.setAttribute("viewBox", view.join(" "));
+    }
+
+    function fitSchematic() {
+        if (!schematicSvg || !schematicExtent) return;
+        const [x, y, w, h] = schematicExtent;
+        const rect = schematicSvg.getBoundingClientRect();
+        const pw = rect.width || 520, ph = rect.height || 300;
+        const scale = Math.min(SCHEMATIC_MAX_SCALE, pw / w, ph / h);
+        const vw = pw / scale, vh = ph / scale;
+        setSchematicView([x + w / 2 - vw / 2, y + h / 2 - vh / 2, vw, vh]);
+    }
+
+    if (schematicSvg) {
+        const toView = (event) => {
+            const rect = schematicSvg.getBoundingClientRect();
+            const [vx, vy, vw, vh] = schematicView;
+            return [vx + ((event.clientX - rect.left) / rect.width) * vw,
+                    vy + ((event.clientY - rect.top) / rect.height) * vh];
+        };
+        schematicSvg.addEventListener("wheel", (event) => {
+            if (!schematicView) return;
+            event.preventDefault();
+            const [px, py] = toView(event);
+            const [vx, vy, vw, vh] = schematicView;
+            const k = Math.exp(Math.max(-0.5, Math.min(0.5, event.deltaY * 0.002)));
+            // Not past 8x the fitted size either way.
+            const [, , ew, eh] = schematicExtent;
+            const nw = Math.min(Math.max(vw * k, ew / 8), Math.max(ew, eh * vw / vh) * 8);
+            const f = nw / vw;
+            setSchematicView([px - (px - vx) * f, py - (py - vy) * f, vw * f, vh * f]);
+        }, { passive: false });
+        let drag = null;
+        schematicSvg.addEventListener("pointerdown", (event) => {
+            if (!schematicView || event.button !== 0) return;
+            drag = { x: event.clientX, y: event.clientY, view: schematicView.slice(), moved: false, id: event.pointerId };
+        });
+        schematicSvg.addEventListener("pointermove", (event) => {
+            if (!drag) return;
+            const ddx = event.clientX - drag.x, ddy = event.clientY - drag.y;
+            if (!drag.moved && Math.hypot(ddx, ddy) < 3) return;
+            if (!drag.moved) {
+                drag.moved = true;
+                schematicSvg.setPointerCapture(drag.id);
+                schematicSvg.classList.add("panning");
+            }
+            const rect = schematicSvg.getBoundingClientRect();
+            const [vx, vy, vw, vh] = drag.view;
+            setSchematicView([vx - ddx * vw / rect.width, vy - ddy * vh / rect.height, vw, vh]);
+        });
+        const endDrag = (event) => {
+            if (!drag) return;
+            // A drag is not a click on what it started over.
+            if (drag.moved) {
+                const swallow = (e) => e.stopPropagation();
+                schematicSvg.addEventListener("click", swallow, { capture: true, once: true });
+                setTimeout(() => schematicSvg.removeEventListener("click", swallow, { capture: true }), 0);
+            }
+            schematicSvg.classList.remove("panning");
+            if (schematicSvg.hasPointerCapture?.(event.pointerId)) schematicSvg.releasePointerCapture(event.pointerId);
+            drag = null;
+        };
+        schematicSvg.addEventListener("pointerup", endDrag);
+        schematicSvg.addEventListener("pointercancel", endDrag);
+        schematicSvg.addEventListener("dblclick", (event) => {
+            if (event.target === schematicSvg || event.target.classList?.contains("sch-backdrop")) fitSchematic();
+        });
+    }
+
+    function schematicOpen() {
+        return !!schematicPanel && !schematicPanel.classList.contains("hidden");
+    }
+
+    function openSchematic() {
+        if (!schematicPanel || !schematicSource) return;
+        schematicPanel.classList.remove("hidden");
+        renderSchematic();
+    }
+
+    function closeSchematic() {
+        if (!schematicPanel) return;
+        schematicPanel.classList.add("hidden");
+        if (resolvedModule) resolvedModule.setHoverBox([]);
+    }
+
+    function svgEl(name, attrs = {}, text) {
+        const el = document.createElementNS(SVG_NS, name);
+        for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value));
+        if (text !== undefined) el.textContent = text;
+        return el;
+    }
+
+    const PORT_TYPE_NAMES = { optical: "Optical", electrical: "Electrical", placement: "Placement" };
+
+    function renderSchematic() {
+        if (!schematicSvg || !schematicSource) return;
+        const { net, cells, name } = schematicSource;
+        const { nodes, edges, types, viewBox } = layoutSchematic(net, cells);
+        const components = nodes.filter((n) => n.kind === "component").length;
+        if (els.schematicTitle) {
+            els.schematicTitle.textContent = shortCellName(name);
+            els.schematicTitle.title = name;
+        }
+        if (els.schematicNote) {
+            els.schematicNote.textContent = `${components} component${components === 1 ? "" : "s"} · ` +
+                `${edges.length} connection${edges.length === 1 ? "" : "s"}`;
+        }
+        if (els.schematicLegend) {
+            els.schematicLegend.replaceChildren(...types.map((type) => {
+                const item = document.createElement("span");
+                item.className = "sch-legend-item";
+                const dot = document.createElement("span");
+                dot.className = "sch-legend-dot";
+                dot.style.background = portColor(type === "other" ? "" : type);
+                item.append(dot, PORT_TYPE_NAMES[type] || "Other");
+                return item;
+            }));
+        }
+        schematicSvg.replaceChildren();
+        const defs = svgEl("defs");
+        const grid = svgEl("pattern", { id: "schGrid", width: 16, height: 16, patternUnits: "userSpaceOnUse" });
+        grid.append(svgEl("circle", { cx: 1, cy: 1, r: 0.9, class: "sch-grid-dot" }));
+        defs.append(grid);
+        schematicSvg.append(defs);
+        // A backdrop far larger than anything drawn, for the dot grid and for
+        // double-click to fit.
+        const [bx, by, bw, bh] = viewBox;
+        const pad = Math.max(bw, bh) * 20;
+        schematicSvg.append(svgEl("rect", { class: "sch-backdrop", x: bx - pad, y: by - pad,
+                                            width: bw + 2 * pad, height: bh + 2 * pad, fill: "url(#schGrid)" }));
+
+        const nodeEls = new Map();
+        const edgeLayer = svgEl("g", { class: "sch-edges" });
+        const nodeLayer = svgEl("g", { class: "sch-nodes" });
+        schematicSvg.append(edgeLayer, nodeLayer);
+        const edgeEls = edges.map((edge) => {
+            const g = svgEl("g", { class: "sch-link" });
+            g.append(svgEl("path", { class: "sch-edge", d: edge.d, stroke: edge.color }));
+            // A wider, invisible copy to hover and click.
+            g.append(svgEl("path", { class: "sch-edge-hit", d: edge.d }));
+            g.append(svgEl("title", {}, edge.via.length
+                ? `Through ${edge.via.length} routing placement${edge.via.length === 1 ? "" : "s"}: ` +
+                  `${edge.via.join(", ")}. Click to show it on the layout`
+                : "Port to port. Click to show it on the layout"));
+            g.addEventListener("mouseenter", () => {
+                g.classList.add("hot");
+                for (const id of edge.ends) nodeEls.get(id)?.classList.add("hot");
+            });
+            g.addEventListener("mouseleave", () => {
+                g.classList.remove("hot");
+                for (const id of edge.ends) nodeEls.get(id)?.classList.remove("hot");
+            });
+            g.addEventListener("click", () => {
+                markSchematicNode(null);
+                for (const other of schematicSvg.querySelectorAll(".sch-link.picked")) other.classList.remove("picked");
+                g.classList.add("picked");
+                syncConnectionHighlight(edge.boxes);
+            });
+            edgeLayer.append(g);
+            return { g, edge };
+        });
+
+        for (const node of nodes) {
+            const g = svgEl("g", { class: `sch-node ${node.kind === "pin" ? "sch-pin" : ""}`, "data-id": node.id });
+            nodeEls.set(node.id, g);
+            if (node.kind === "pin") {
+                const color = node.ports[0].color;
+                g.append(svgEl("polygon", { class: "sch-shape", points: node.outline.map((p) => p.join(",")).join(" "),
+                                            style: `--port: ${color}` }));
+                const tip = node.facing === "right" ? -4 : node.facing === "left" ? 4 : 0;
+                g.append(svgEl("text", { class: "sch-pin-label", x: node.x + node.w / 2 + tip,
+                                         y: node.y + node.h / 2 + (node.facing === "top" ? 3 : node.facing === "bottom" ? -3 : 0) },
+                               node.label));
+            } else {
+                g.append(svgEl("rect", { class: "sch-shape", x: node.x, y: node.y, width: node.w, height: node.h, rx: 5 }));
+                // Centered in what the port names along the top and bottom
+                // leave free.
+                const topRoom = node.ports.some((p) => p.side === "top") ? 12 : 0;
+                const bottomRoom = node.ports.some((p) => p.side === "bottom") ? 12 : 0;
+                const cy = node.y + topRoom + (node.h - topRoom - bottomRoom) / 2;
+                g.append(svgEl("text", { class: "sch-label", x: node.x + node.w / 2, y: node.sub ? cy - 6 : cy },
+                               node.label));
+                if (node.sub) {
+                    g.append(svgEl("text", { class: "sch-sub", x: node.x + node.w / 2, y: cy + 8 }, node.sub));
+                }
+            }
+            for (const port of node.ports) {
+                g.append(svgEl("line", { class: "sch-stub", x1: port.x, y1: port.y, x2: port.sx, y2: port.sy,
+                                         stroke: port.color }));
+                g.append(svgEl("circle", { class: `sch-port ${port.connected ? "" : "open"}`,
+                                           cx: port.connected ? port.x : port.sx, cy: port.connected ? port.y : port.sy,
+                                           r: port.connected ? 2.4 : 3, style: `--port: ${port.color}` },
+                               undefined));
+                const last = g.lastChild;
+                last.append(svgEl("title", {}, `${node.name}.${port.name}${port.type ? ` (${port.type})` : ""}` +
+                                              (port.connected ? "" : ", meets nothing")));
+                if (node.kind === "component") {
+                    // The port's name, inside the box next to it.
+                    const inset = 8;
+                    const attrs = {
+                        left: { x: port.x + inset, y: port.y, "text-anchor": "start" },
+                        right: { x: port.x - inset, y: port.y, "text-anchor": "end" },
+                        top: { x: port.x, y: port.y + inset + 3, "text-anchor": "middle" },
+                        bottom: { x: port.x, y: port.y - inset - 3, "text-anchor": "middle" }
+                    }[port.side];
+                    g.append(svgEl("text", { class: "sch-port-name", ...attrs }, port.name));
+                }
+            }
+            g.append(svgEl("title", {}, node.kind === "pin" ? `Pin ${node.name} of ${name}`
+                : `${node.name}${node.cell ? ` (${node.cell})` : ""}\nClick to show it on the layout, double-click to open ` +
+                  "its cell as the top cell"));
+            g.addEventListener("mouseenter", () => {
+                for (const { g: link, edge } of edgeEls) if (edge.ends.includes(node.id)) link.classList.add("lit");
+                if (node.box) resolvedModule?.setHoverBox(node.box.slice());
+            });
+            g.addEventListener("mouseleave", () => {
+                for (const { g: link } of edgeEls) link.classList.remove("lit");
+                resolvedModule?.setHoverBox([]);
+            });
+            if (node.box) {
+                const [minX, minY, maxX, maxY] = node.box;
+                g.addEventListener("click", () => {
+                    for (const other of schematicSvg.querySelectorAll(".sch-link.picked")) other.classList.remove("picked");
+                    markSchematicNode(node.id);
+                    modulePromise.then((Module) => {
+                        Module.setCellHighlight([minX, minY, maxX, maxY]);
+                        Module.zoomToBox(minX, minY, maxX, maxY);
+                    });
+                });
+                g.addEventListener("dblclick", () => {
+                    setTopCell(node.cell, "a").catch((err) => {
+                        if (err && err.name !== "AbortError") fail("[GDS] top cell switch failed:", err);
+                    });
+                });
+            }
+            nodeLayer.append(g);
+        }
+        schematicExtent = viewBox;
+        fitSchematic();
+        markSchematicSelection(selection);
+    }
+
+    function markSchematicNode(id) {
+        if (!schematicSvg) return;
+        for (const g of schematicSvg.querySelectorAll(".sch-node")) {
+            g.classList.toggle("sch-selected", g.getAttribute("data-id") === id);
+        }
+    }
+
+    // A placement in the top cell selected on the canvas marks its box: the
+    // one whose placement has the same box.
+    function markSchematicSelection(info) {
+        if (!schematicOpen() || !schematicSource) return;
+        if (!info || info.kind !== "instance" || info.level !== 1) {
+            markSchematicNode(null);
+            return;
+        }
+        const { minX, minY, maxX, maxY } = info.bbox;
+        const near = (a, b) => Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a));
+        const index = schematicSource.net.instances.findIndex(({ box }) =>
+            near(box[0], minX) && near(box[1], minY) && near(box[2], maxX) && near(box[3], maxY));
+        markSchematicNode(index >= 0 ? `i${index}` : null);
     }
 
     // A connection's placements, outlined with the hierarchy's dashed boxes
@@ -3702,6 +4010,7 @@ export function createViewer(mountTarget) {
         pushExtraSelections();
         updateSpotlight();
         followSelectionInHierarchy(info);
+        markSchematicSelection(info);
         modulePromise.then((Module) => {
             if (selection !== info) return;
             if (!info) {

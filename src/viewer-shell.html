@@ -95,6 +95,28 @@
             title="Show the design's cell hierarchy (H)" data-key-action="toggleHierarchy"
             data-title="Show the design's cell hierarchy" data-key-hint=" ({key})">Hierarchy</button>
 
+    <!-- The top cell drawn as a schematic of its connectivity from the
+         layout's ports (see schematic.js and renderSchematic in viewer.js).
+         Opened from the Connections folder. -->
+    <div id="schematicPanel" class="hidden" role="region" aria-label="Schematic">
+        <div id="schematicHeader">
+            <span id="schematicTitle">Schematic</span>
+            <span id="schematicNote"></span>
+            <button id="schematicFit" type="button" class="sch-tool"
+                title="Fit the schematic to the panel (or double-click the background)">Fit</button>
+            <button id="schematicExpand" type="button" class="sch-tool" aria-pressed="false"
+                title="Make the panel larger">Expand</button>
+            <button id="schematicHide" type="button" class="sch-tool icon-only"
+                aria-label="Hide the schematic" title="Hide the schematic">✕</button>
+        </div>
+        <svg id="schematicSvg" xmlns="http://www.w3.org/2000/svg" role="img"
+             aria-label="Schematic of the top cell"></svg>
+        <div id="schematicFooter">
+            <span id="schematicLegend"></span>
+            <span id="schematicHint">Scroll to zoom, drag to pan. Click a box or line to show it on the layout.</span>
+        </div>
+    </div>
+
     <div id="debugPanel" class="hidden">
         <div id="debugPanelHeader">
             <span>Debug tools</span>

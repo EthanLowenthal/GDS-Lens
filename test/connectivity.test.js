@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { parseNetlist, instanceLabels, connectivityEdges, endLabel, shortCellName } from "../src/connectivity.js";
+import { layoutSchematic, overlaps, sideOf } from "../src/schematic.js";
 import { loadModule, skip as wasmSkip } from "./wasm-build.js";
 import { chromium, defaultVariant, withPayload } from "./payload.js";
 
@@ -107,8 +108,10 @@ test("the Connections panel lists the top cell's connections", { skip: browserSk
         });
         assert.ok(rows, "no Connections folder");
         assert.strictEqual(rows.title, "Connections (3)");
-        assert.strictEqual(rows.rows.length, 3);
-        assert.match(rows.rows[2], /^bend_o1 ↔ bend_o2$/);
+        // The schematic's button, then the three connections.
+        assert.strictEqual(rows.rows.length, 4);
+        assert.strictEqual(rows.rows[0], "Show schematic");
+        assert.match(rows.rows[3], /^bend_o1 ↔ bend_o2$/);
         // A row outlines and frames what it runs through.
         await page.evaluate(() => {
             const root = document.querySelector("gds-lens").shadowRoot;
@@ -116,6 +119,102 @@ test("the Connections panel lists the top cell's connections", { skip: browserSk
                 .find((r) => r.querySelector(".lil-name")?.textContent === "bend_o1 ↔ bend_o2")
                 .querySelector("button").click();
         });
+        assert.deepEqual(pageErrors, [], "the page threw");
+    }, { "ports.gds": { type: "application/octet-stream", body: bytes } });
+});
+
+test("schematic: a box per component and pin, none overlapping, a line per connection", () => {
+    // Everything at one point, so the boxes have to be pushed apart.
+    const crowded = { ...NET, instances: NET.instances.map((inst) => ({ ...inst, box: [0, 0, 1, 1] })) };
+    const { nodes, edges } = layoutSchematic(crowded, CELLS);
+    assert.deepStrictEqual(nodes.map((n) => `${n.kind}:${n.label}`), ["component:splitter", "pin:in", "pin:out"]);
+    for (let a = 0; a < nodes.length; a++) {
+        for (let b = a + 1; b < nodes.length; b++) {
+            assert.ok(!overlaps(nodes[a], nodes[b]), `${nodes[a].label} overlaps ${nodes[b].label}`);
+        }
+    }
+    assert.strictEqual(edges.length, 2);
+    assert.deepStrictEqual(edges[0].via, ["straight_L10", "bend_euler_R10"]);
+    // Every line is right-angled.
+    for (const { points } of edges) {
+        for (let k = 1; k < points.length; k++) {
+            assert.ok(points[k][0] === points[k - 1][0] || points[k][1] === points[k - 1][1]);
+        }
+    }
+    // Two lines leaving the same box the same way do not share a run.
+    const fan = {
+        instances: [
+            { cell: 2, name: "a", xform: [1, 0, 0, 1, 0, 0], box: [0, 0, 10, 10],
+              ports: [pin("o1", 10, 2, 0), pin("o2", 10, 8, 0)] },
+            { cell: 2, name: "b", xform: [1, 0, 0, 1, 0, 0], box: [100, 50, 110, 60],
+              ports: [pin("o1", 100, 52, 180), pin("o2", 100, 58, 180)] }
+        ],
+        pins: [], connections: [[0, 0, 1, 0], [0, 1, 1, 1]], unconnected: []
+    };
+    const runs = layoutSchematic(fan, CELLS).edges.map(({ points }) => points[2][0]);
+    assert.strictEqual(runs.length, 2);
+    assert.ok(Math.abs(runs[0] - runs[1]) >= 6, `lanes too close: ${runs}`);
+    assert.deepStrictEqual([sideOf(0), sideOf(90), sideOf(180), sideOf(270), sideOf(-90)],
+        ["right", "top", "left", "bottom", "bottom"]);
+});
+
+test("the schematic draws the top cell and follows the canvas selection", { skip: browserSkip }, async () => {
+    const bytes = fs.readFileSync(path.join(__dirname, "fixtures", "kfactory_ports.gds"));
+    await withPayload(defaultVariant, async (page, port) => {
+        const pageErrors = [];
+        page.on("pageerror", (err) => pageErrors.push(String(err).split("\n")[0]));
+        await page.goto(`http://127.0.0.1:${port}/gds-lens.html?src=ports.gds`);
+        const idle = () => page.waitForFunction(() => document.querySelector("gds-lens")?.shadowRoot
+            ?.getElementById("loadingOverlay")?.classList.contains("hidden"), { timeout: 60_000 });
+        await idle();
+        // The MZI as the top cell: two couplers and its two pins.
+        const mzi = await page.evaluate(() => {
+            const root = document.querySelector("gds-lens").shadowRoot;
+            [...root.querySelectorAll(".lil-controller")]
+                .find((r) => r.querySelector(".lil-name")?.textContent === "Show schematic")
+                .querySelector("button").click();
+            return root.querySelector("#schematicSvg .sch-node:not(.sch-pin) > title").textContent;
+        });
+        assert.match(mzi, /^mzi \(mzi_/);
+        await page.evaluate(() => document.querySelector("gds-lens").shadowRoot
+            .querySelector("#schematicSvg .sch-node:not(.sch-pin)")
+            .dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+        await page.waitForFunction(() => /^mzi_/.test(document.querySelector("gds-lens").shadowRoot
+            .getElementById("schematicTitle").title), { timeout: 60_000 });
+        assert.strictEqual(await page.evaluate(() => document.querySelector("gds-lens").shadowRoot
+            .getElementById("schematicTitle").textContent), "mzi");
+        await idle();
+        const nodes = () => page.evaluate(() => [...document.querySelector("gds-lens").shadowRoot
+            .querySelectorAll("#schematicSvg .sch-node")].map((g) =>
+            `${g.querySelector("text").textContent}${g.classList.contains("sch-selected") ? "*" : ""}`));
+        assert.deepStrictEqual(await nodes(), ["cp1", "cp2", "o1", "o2"]);
+        assert.strictEqual(await page.evaluate(() => document.querySelector("gds-lens").shadowRoot
+            .querySelectorAll("#schematicSvg .sch-edge").length), 4);
+
+        // Selecting cp2's placement on the canvas marks its box. Its box is
+        // the instance's, from the netlist; select at its middle at the Cell
+        // level.
+        await page.evaluate(() => {
+            const root = document.querySelector("gds-lens").shadowRoot;
+            [...root.querySelectorAll(".pick-row button")].find((b) => b.textContent === "Cell").click();
+        });
+        const center = await page.evaluate(async () => {
+            const element = document.querySelector("gds-lens");
+            const cells = (await element.getTopCells()).current;
+            return cells;
+        });
+        assert.match(center, /^mzi_/);
+        // cp2 sits at the right end of the MZI; its ports are o2 at x 81.1.
+        const picked = await page.evaluate(async () => {
+            const element = document.querySelector("gds-lens");
+            for (let x = 60; x < 81; x += 0.5) {
+                const info = await element.selectAt(x, 0);
+                if (info && info.kind === "instance" && info.instanceName === "cp2") return info.instanceName;
+            }
+            return null;
+        });
+        assert.strictEqual(picked, "cp2");
+        assert.deepStrictEqual(await nodes(), ["cp1", "cp2*", "o1", "o2"]);
         assert.deepEqual(pageErrors, [], "the page threw");
     }, { "ports.gds": { type: "application/octet-stream", body: bytes } });
 });

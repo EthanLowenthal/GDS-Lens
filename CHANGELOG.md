@@ -9,6 +9,22 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Added
+
+- **Show schematic**, in the Connections folder, draws the top cell's
+  connectivity from the layout's ports: a box per component with its
+  instance name and cell, placed where it sits in the layout and spread out
+  so none overlap; a tag per pin of the cell, pointing the way it faces; each
+  port on the side it faces, named inside the box and colored like the
+  canvas's port markers, hollow when it meets nothing; and a right-angled
+  line per connection, with routing folded away and parallel lines kept
+  apart. Hovering a box outlines its placement on the canvas and brings out
+  its lines; clicking it outlines and frames it, and double-clicking opens
+  its cell as the top cell. Clicking a line outlines and frames the routing
+  it stands for. Scroll to zoom, drag to pan, **Fit** or a double-click on
+  the background to fit, **Expand** for a larger panel. A placement in the
+  top cell selected on the canvas is marked in the schematic.
+
 ## [1.12.0] - 2026-12-15
 
 ### Added
