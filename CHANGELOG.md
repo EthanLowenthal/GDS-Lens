@@ -9,6 +9,8 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-17
+
 ### Added
 
 - **Show schematic**, in the Connections folder, draws the top cell's
