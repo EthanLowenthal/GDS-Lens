@@ -9,6 +9,8 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-13
+
 ### Added
 
 - Shift+click adds to the selection, or takes out what is already in it.
