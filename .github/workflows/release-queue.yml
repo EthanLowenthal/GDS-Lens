@@ -1,0 +1,98 @@
+# Releases queued versions one at a time, on the dates their changelog
+# entries give.
+#
+# The branch elowenthal/release-queue holds finished releases ahead of main:
+# for each, its commits followed by a version commit whose subject is the bare
+# version (`1.10.0`) and whose CHANGELOG.md has `## [1.10.0] - YYYY-MM-DD`.
+# Once a day this finds the first queued version newer than main's
+# package.json. If its date has come, it cherry-picks that release's commits
+# onto main and pushes main and the `v<version>` tag. The tag starts
+# publish.yml. The changelog keeps the queued date even when a release goes
+# out late: changing it would make the next release's cherry-pick conflict.
+#
+# The push uses the RELEASE_TOKEN secret (a fine-grained token with Contents
+# read and write on this repository), not GITHUB_TOKEN: a tag pushed with
+# GITHUB_TOKEN does not start other workflows, so nothing would publish.
+#
+# To hold a release, change its date on the queue branch. To stop the queue,
+# disable this workflow. A cherry-pick that conflicts (main moved under the
+# queue) fails the run and pushes nothing: rebase the queue onto main.
+
+name: Release queue
+
+on:
+  schedule:
+    - cron: "17 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-queue
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Release the next queued version if it is due
+        env:
+          QUEUE: elowenthal/release-queue
+        run: |
+          set -euo pipefail
+          git fetch origin "$QUEUE" --tags
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          current="$(jq -r .version package.json)"
+          base="$(git merge-base HEAD "origin/$QUEUE")"
+          start="$base"
+          next="" sha=""
+          while read -r commit subject; do
+            if [[ "$subject" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              newest="$(printf '%s\n%s\n' "$current" "$subject" | sort -V | tail -1)"
+              if [ "$subject" != "$current" ] && [ "$newest" = "$subject" ]; then
+                next="$subject" sha="$commit"
+                break
+              fi
+              start="$commit"
+            fi
+          done < <(git log --reverse --format='%H %s' "$base..origin/$QUEUE")
+
+          if [ -z "$next" ]; then
+            echo "Nothing queued after $current."
+            exit 0
+          fi
+          if git rev-parse -q --verify "refs/tags/v$next" >/dev/null; then
+            echo "::error::v$next is already tagged but main's package.json says $current."
+            exit 1
+          fi
+
+          due="$(git show "$sha:CHANGELOG.md" | sed -n "s/^## \[$next\] - \([0-9-]*\)$/\1/p" | head -1)"
+          today="$(date -u +%F)"
+          if [ -z "$due" ]; then
+            echo "::error::CHANGELOG.md at $sha has no '## [$next] - date' heading."
+            exit 1
+          fi
+          if [[ "$due" > "$today" ]]; then
+            echo "Next is $next, due $due."
+            exit 0
+          fi
+
+          echo "Releasing $next (queued for $due) from $start..$sha"
+          git cherry-pick "$start..$sha"
+          if [ "$(jq -r .version package.json)" != "$next" ]; then
+            echo "::error::after the cherry-pick package.json is not $next."
+            exit 1
+          fi
+          git tag "v$next"
+          git push origin HEAD:main
+          git push origin "v$next"
