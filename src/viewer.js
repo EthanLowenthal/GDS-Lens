@@ -293,6 +293,21 @@ export function createViewer(mountTarget) {
         return Number.isFinite(count) && count >= 0 ? count : null;
     };
     const cacheMinOverride = cacheMinRequested();
+    // The same for the polygon count above which a repeated cell is drawn
+    // instanced (see kInstanceThreshold in renderer.cpp): 0 instances every
+    // cell placed often enough, so a test can reach the instanced paths, and
+    // the small-copy boxes, with a small fixture.
+    const instanceThresholdOverride = (() => {
+        let raw;
+        try {
+            raw = new URLSearchParams(location.search).get("gdsInstanceThreshold");
+        } catch {
+            return null;
+        }
+        if (raw === null || raw === "") return null;
+        const count = Number(raw);
+        return Number.isFinite(count) && count >= 0 ? count : null;
+    })();
 
     // Breadcrumbs: the panel always, the host's console only when asked.
     function trace(...args) {
@@ -581,6 +596,9 @@ export function createViewer(mountTarget) {
         // lists the top cell's either way. Matches g_show_ports in renderer.cpp.
         showPorts: false,
         mergeOverlaps: false,
+        // Dims everything outside what is selected. Viewer-side: the
+        // renderer only draws the boxes it is handed (see updateSpotlight).
+        spotlight: false,
         // On by default -- matches g_show_grid in renderer.cpp, which is the
         // renderer's own initial state (nothing pushes this value down at startup).
         showGrid: true
@@ -602,6 +620,7 @@ export function createViewer(mountTarget) {
         showText: (Module, on) => Module.setShowText(on),
         showPorts: (Module, on) => Module.setShowPorts(on),
         mergeOverlaps: (Module, on) => Module.setMergeMode(on),
+        spotlight: () => updateSpotlight(),
         showGrid: (Module, on) => Module.setShowGrid(on)
     };
 
@@ -714,6 +733,11 @@ export function createViewer(mountTarget) {
     // internal edges) -- a pure render-mode toggle, no re-parse involved.
     const mergeController = displayFolder.add(actions, "mergeOverlaps").name("Merge Overlaps")
         .onChange((on) => setDisplay("mergeOverlaps", on));
+    // Everything outside the selection is dimmed, so a placement or a shape
+    // reads against the rest of the design without hiding it.
+    const spotlightController = displayFolder.add(actions, "spotlight").name("Spotlight")
+        .onChange((on) => setDisplay("spotlight", on));
+    spotlightController.domElement.title = "Dim everything outside the selection";
     // Background reference grid, pitched at a power-of-ten nm/µm/mm step that
     // follows the zoom (see draw_grid).
     const gridController = displayFolder.add(actions, "showGrid").name("Grid")
@@ -724,6 +748,7 @@ export function createViewer(mountTarget) {
         showText: textController,
         showPorts: portsController,
         mergeOverlaps: mergeController,
+        spotlight: spotlightController,
         showGrid: gridController
     };
 
@@ -1927,6 +1952,7 @@ export function createViewer(mountTarget) {
                 // Selection outlines every placement; the camera still frames all of
                 // them at once, since that's the one view that shows the row's whole
                 // meaning.
+                hierarchyCopyPath = null;
                 hierarchySelect(row, path, boxes);
                 if (!box) return;
                 modulePromise.then((Module) => Module.zoomToBox(box.minX, box.minY, box.maxX, box.maxY));
@@ -1934,7 +1960,11 @@ export function createViewer(mountTarget) {
 
             // Re-selecting after a rebuild (a reload, or reopening a branch) puts
             // the outlines back without moving the camera -- only a click moves it.
-            if (path === hierarchySelectedPath) hierarchySelect(row, path, boxes);
+            if (path === hierarchySelectedPath) {
+                const copy = path === hierarchyCopyPath && hierarchyCopyBox ? [hierarchyCopyBox] : null;
+                hierarchySelect(row, path, copy || boxes);
+            }
+            if (path === hierarchyScrollPath) row.scrollIntoView({ block: "nearest" });
             // ...except a rebuild the search asked for, which is standing in for the
             // click the user would have made if the row had been on screen: that one
             // frames the cell and scrolls the row it made to it (see revealCell).
@@ -1943,6 +1973,32 @@ export function createViewer(mountTarget) {
                 if (box) modulePromise.then((Module) => Module.zoomToBox(box.minX, box.minY, box.maxX, box.maxY));
             }
             if (hierarchyExpanded.has(path)) setExpanded(true);
+        }
+    }
+
+    // An instance selected on the canvas opens the tree to its row and
+    // outlines only that copy, not every placement the row stands for. Only
+    // while the panel is open: a closed panel shows nothing to follow.
+    let hierarchyCopyPath = null;
+    let hierarchyCopyBox = null;
+    let hierarchyScrollPath = null;
+    function followSelectionInHierarchy(info) {
+        if (!info || info.kind !== "instance" || !hierarchyModel) return;
+        if (!hierarchyPanel || hierarchyPanel.classList.contains("hidden")) return;
+        const names = info.path.map((step) => step.cell);
+        const root = (hierarchyModel.roots || []).map((index) => hierarchyModel.cells[index])
+            .find((cell) => cell && cell.name === names[0] && (!comparing() || cell.slot === info.slot));
+        if (!root) return;
+        names[0] = rootPathKey(root);
+        for (let i = 1; i < names.length; i++) hierarchyExpanded.add(names.slice(0, i).join("/"));
+        hierarchySelectedPath = names.join("/");
+        hierarchyCopyPath = hierarchySelectedPath;
+        hierarchyCopyBox = info.bbox;
+        hierarchyScrollPath = hierarchySelectedPath;
+        try {
+            rebuildHierarchyRows();
+        } finally {
+            hierarchyScrollPath = null;
         }
     }
 
@@ -3012,6 +3068,9 @@ export function createViewer(mountTarget) {
     // The selected shape (a ShapeInfo, see types/gds-lens.d.ts), the point it
     // was picked at, and the stack of shapes there it is one of.
     let selection = null;
+    // The rest of a Shift+click multi-selection, oldest first; `selection`
+    // is the one picked last, which the card describes.
+    let extraSelections = [];
     let lastPick = null;
     // Bumped by every pick and every clear, so an answer that arrives after a
     // newer click (or after Escape) is dropped rather than applied.
@@ -3528,9 +3587,13 @@ export function createViewer(mountTarget) {
         return info;
     }
 
-    function applySelection(info) {
+    function applySelection(info, { keepExtras = false } = {}) {
+        if (!keepExtras || !info) extraSelections = [];
         const changed = selection !== info;
         selection = info;
+        pushExtraSelections();
+        updateSpotlight();
+        followSelectionInHierarchy(info);
         modulePromise.then((Module) => {
             if (selection !== info) return;
             if (!info) {
@@ -3543,6 +3606,70 @@ export function createViewer(mountTarget) {
         });
         renderInspectCard();
         if (changed) hostElement.dispatchEvent(new CustomEvent("gds-select", { detail: info }));
+    }
+
+    // The extra selections' outlines, handed to the renderer as one batch.
+    function pushExtraSelections() {
+        const points = [], counts = [];
+        for (const info of extraSelections) {
+            if (info.kind === "label") {
+                const { x, y } = info.anchor;
+                points.push(x, y, x, y);
+                counts.push(2);
+                continue;
+            }
+            points.push(...info.points);
+            counts.push(info.points.length / 2);
+        }
+        modulePromise.then((Module) => Module.setExtraSelections(points, counts));
+    }
+
+    // The spotlight's boxes: every selected shape's or placement's box, or
+    // none while it is off. A label has no size in the layout to light.
+    function updateSpotlight() {
+        const lit = actions.spotlight && selection ? [...extraSelections, selection] : [];
+        const boxes = [];
+        for (const info of lit) {
+            if (info.kind === "label") continue;
+            boxes.push(info.bbox.minX, info.bbox.minY, info.bbox.maxX, info.bbox.maxY);
+        }
+        modulePromise.then((Module) => Module.setSpotlight(boxes));
+    }
+
+    // What makes two selections the same one, for Shift+click to take a
+    // selected thing back out.
+    function selectionKey(info) {
+        if (info.kind === "instance") {
+            const hit = selectionHits.get(info);
+            return hit ? `i:${placementKey(hit, info.level)}` : `i:${info.slot}|${info.pathText}`;
+        }
+        if (info.kind === "label") return `l:${info.slot}|${info.text}|${info.anchor.x},${info.anchor.y}`;
+        return `p:${info.slot}|${info.layer}/${info.datatype}|${info.pathText}|${info.points.join(",")}`;
+    }
+
+    // Shift+click: adds what a click there would select to the selection,
+    // or takes it out when it is already in it.
+    async function toggleAt(x, y) {
+        const generation = ++pickGeneration;
+        const Module = await modulePromise;
+        const hits = await shapesAt(Module, x, y);
+        if (generation !== pickGeneration) return;
+        const targets = targetsFor(hits, pickLevel);
+        if (targets.length === 0) return;
+        lastPick = { x, y, zoom: Module.getCamera().zoom };
+        const info = describeTarget(Module, targets[0], 0, targets.length);
+        const key = selectionKey(info);
+        const all = selection ? [...extraSelections, selection] : [...extraSelections];
+        const at = all.findIndex((other) => selectionKey(other) === key);
+        if (at >= 0) {
+            all.splice(at, 1);
+            const latest = all.pop() || null;
+            extraSelections = all;
+            applySelection(latest, { keepExtras: true });
+        } else {
+            extraSelections = all;
+            applySelection(info, { keepExtras: true });
+        }
     }
 
     function clearShapeSelection() {
@@ -3737,9 +3864,12 @@ export function createViewer(mountTarget) {
         els.inspectFrame.title = isLabel ? "Center the view on this label" : `Zoom the view to this ${noun}`;
         renderCardProperties(info);
         const Noun = noun[0].toUpperCase() + noun.slice(1);
-        els.inspectStatus.textContent = info.count > 1
-            ? `${Noun} ${info.index + 1} of ${info.count} here. Click again for the next one.`
-            : "";
+        const status = [];
+        if (info.count > 1) status.push(`${Noun} ${info.index + 1} of ${info.count} here. Click again for the next one.`);
+        if (extraSelections.length > 0) {
+            status.push(`${extraSelections.length + 1} selected. Shift+click adds or removes one.`);
+        }
+        els.inspectStatus.textContent = status.join(" ");
         placeInspectCard(info);
     }
 
@@ -3912,6 +4042,13 @@ export function createViewer(mountTarget) {
             // pixel or two on the way still counts as the same spot.
             const again = selection && lastPick && lastPick.zoom === camera.zoom &&
                 Math.hypot(x - lastPick.x, y - lastPick.y) * camera.zoom <= CLICK_SLOP_PX;
+            if (event.shiftKey) {
+                toggleAt(x, y).catch((err) => {
+                    fail("[GDS] inspecting the clicked point failed:", err);
+                    showCopyToast(`Couldn't inspect this layout: ${err.message || err}`);
+                });
+                return;
+            }
             // Alt+click goes one level up: from the selection, when it is on
             // the same spot, else from what a plain click there would select.
             // (Ctrl+click is the macOS context menu, so it is not used.)
@@ -4100,6 +4237,7 @@ export function createViewer(mountTarget) {
         { keys: "Shift", label: "While measuring: keep the ruler horizontal or vertical" },
         { keys: "Click", label: "Select the shape (or, with Select on Cell or Auto, the placement) under the pointer; click again for the one below it" },
         { keys: "Alt+Click", label: "Select one level up: the placement that holds what is selected" },
+        { keys: "Shift+Click", label: "Add to the selection, or take out what is already in it" },
         { keys: "Drag", label: "Pan the view" },
         { keys: "Scroll", label: "Zoom the view" }
     ];
@@ -5640,6 +5778,7 @@ export function createViewer(mountTarget) {
         // (world µm; `index` steps down through the shapes under the point),
         // and Escape's clearing of it. Each change is also a gds-select event.
         getSelection: () => selection,
+        getSelections: () => (selection ? [...extraSelections, selection] : []),
         selectAt: (x, y, index = 0) => pickAt(x, y, index),
         clearSelection: clearShapeSelection,
         // ---- Keyboard ----
@@ -5838,7 +5977,8 @@ export function createViewer(mountTarget) {
         // as relaying to the panel; see the console patch in wasm-worker.js.
         // `root` is the cell to draw as the top, null for all of them.
         worker.postMessage(
-            { type: "parse", fileData: transfer, debug: traceToConsole, shard, root: slot.topCell },
+            { type: "parse", fileData: transfer, debug: traceToConsole, shard, root: slot.topCell,
+              instanceThreshold: instanceThresholdOverride ?? undefined },
             [transfer]
         );
         trace("[GDS] worker.postMessage('parse') call returned");

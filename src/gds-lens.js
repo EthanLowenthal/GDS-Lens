@@ -372,6 +372,10 @@ export class GdsLens extends ElementBase {
         return (await this.ready).getSelection();
     }
 
+    async getSelections() {
+        return (await this.ready).getSelections();
+    }
+
     async selectAt(x, y, index = 0) {
         return (await this.ready).selectAt(x, y, index);
     }

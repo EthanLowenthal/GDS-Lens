@@ -151,6 +151,7 @@ The element exposes the following members:
 | `getTopCells(slot?)` | `Promise<{cells, current}>` | The file's own top cells, and the cell drawn as the top (`null` when all of them are drawn). |
 | `setTopCell(name, slot?)` | `Promise<void>` | Draws one cell as the top: only that cell and what it places, at its own origin, framed. Any cell can be named. `null` draws every top cell again. Rejects if the layout has no cell by that name. |
 | `getSelection()` | `Promise<ShapeInfo \| null>` | The shape, text label or placement selected by a click on the canvas or by `selectAt()`, or `null`. `kind` is `"polygon"`, `"label"` or `"instance"`. |
+| `getSelections()` | `Promise<ShapeInfo[]>` | Everything selected, oldest first: more than one after Shift+click adds to the selection. The last is what `getSelection()` returns. |
 | `selectAt(x, y, index?)` | `Promise<ShapeInfo \| null>` | Selects the shape under a point in microns, as a click there does, and resolves to it. While text is drawn, a label whose drawn text covers the point is selected too. `index` picks the one that many after the first, in order of how near each shape's outline or label's text is to the point. Resolves `null`, and clears the selection, when nothing on a visible layer is there. |
 | `clearSelection()` | `Promise<void>` | Clears the selection. |
 

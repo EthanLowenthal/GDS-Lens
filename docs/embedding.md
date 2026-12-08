@@ -42,7 +42,7 @@ can implement any of the following methods:
 | `unloadMarkers()` | `void` | The loaded marker database is dismissed. |
 | `loadViews(viewer)` | `Promise<View[]>` | Once at mount, for saved camera positions. |
 | `saveViews(views, viewer)` | `void` | The saved-view set changed. Persist it. |
-| `loadDisplay(viewer)` | `Promise<DisplayPrefs \| null>` | Once at mount, for the Display toggles (Fill, Text, Ports, Merge Overlaps, Grid). Fill is stored as two booleans: `showInfill` (Hatch or Solid) and `solidFill` (Solid) to start with. |
+| `loadDisplay(viewer)` | `Promise<DisplayPrefs \| null>` | Once at mount, for the Display toggles (Fill, Text, Ports, Merge Overlaps, Spotlight, Grid). Fill is stored as two booleans: `showInfill` (Hatch or Solid) and `solidFill` (Solid) to start with. |
 | `saveDisplay(prefs, viewer)` | `void` | The user flipped a Display toggle. Persist all of them. |
 | `promptViewName(existing)` | `Promise<string \| null>` | A view is being saved. `existing` is the names already used. |
 | `requestReload()` | `void` | The user asks to re-read the layout. |
@@ -77,6 +77,7 @@ rather than answering it:
 | `runAction(action)` | Do what one of the viewer's keys does: `"toggleHierarchy"`, `"focusFind"`, `"toggleMeasure"`, `"previousMarker"`, `"nextMarker"`, or `"showShortcuts"` to open the Keyboard Shortcuts dialog. Unknown actions are ignored. |
 | `refreshShortcuts()` | Ask `shortcuts()` again, after the user changed a binding. See [Keyboard shortcuts](#keyboard-shortcuts). |
 | `getSelection()` | The selected shape as a `ShapeInfo`, or `null`. Returns the value directly, not a promise. |
+| `getSelections()` | Everything selected as `ShapeInfo`s, oldest first; the last is `getSelection()`'s. Returns the value directly, not a promise. |
 | `selectAt(x, y, index?)` | Select the shape under a point in microns, as a click does. See [Selecting a shape](#selecting-a-shape). |
 | `clearSelection()` | Clear the selection, as `Esc` does. |
 | `element` | The `<gds-lens>` the viewer is mounted in. Bind anything of your own to this rather than to `window`, so it stays inside the component. |
