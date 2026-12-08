@@ -9,6 +9,20 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Added
+
+- A **Connections** folder lists how the top cell's placements connect,
+  read from where their ports meet: two ports at the same point, facing
+  each other, with the same width. Chains of straights, bends and tapers
+  between two components are folded into one row, and the routing they went
+  through is in its tooltip. A row outlines and frames every placement the
+  connection runs through, and ports that meet nothing are listed too. The
+  layout's geometry is not checked, only its ports. A placement with no
+  instance name is listed by its cell's name, shortened to its first words
+  when the name is a long generated one (the full name is in the tooltip).
+- Each cell in the hierarchy model whose placements have ports carries
+  their connectivity as `netlist` (JSON).
+
 ## [1.11.0] - 2026-12-13
 
 ### Added

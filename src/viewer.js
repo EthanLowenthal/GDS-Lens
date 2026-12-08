@@ -4,6 +4,7 @@ import { describeLoadFailure, describeDecodeFailure } from "./load-errors.js";
 import { decodeLayoutBytes, looksGzipped } from "./layout-bytes.js";
 import { propertyRows, oneLine } from "./property-format.js";
 import { scanGdsTags, planShards, shardCount, mergeShardResults, packTag } from "./parse-split.js";
+import { parseNetlist, instanceLabels, connectivityEdges, endLabel } from "./connectivity.js";
 // Resolved by the build to engine-source.js (the served payloads) or
 // engine-source.esm.js (the bundled module). A bare specifier because
 // esbuild's alias only rewrites those, not relative paths.
@@ -2711,6 +2712,113 @@ export function createViewer(mountTarget) {
     function applyPorts(Module, ports, hierarchy) {
         Module.setPorts(ports || EMPTY_PORTS);
         renderPortsPanel(ports, hierarchy);
+        renderConnectionsPanel(hierarchy);
+    }
+
+    // ---- Connections panel ----
+    // How the drawn top cell's placements connect, read from where their
+    // ports meet (see connectivity.js): one row per connection between
+    // components or the cell's own pins, with the routing between them
+    // folded into the row. A click outlines every placement the connection
+    // runs through. Absent for a top cell none of whose placements has ports.
+    let connectionsFolder = null;
+    const MAX_CONNECTION_ROWS = 300;
+
+    function removeConnectionsPanel() {
+        if (!connectionsFolder) return;
+        connectionsFolder.destroy();
+        connectionsFolder = null;
+    }
+
+    function renderConnectionsPanel(hierarchy) {
+        removeConnectionsPanel();
+        const cells = (hierarchy && hierarchy.cells) || [];
+        const tops = ((hierarchy && hierarchy.roots) || [])
+            .map((index) => ({ cell: cells[index], net: cells[index] && parseNetlist(cells[index].netlist) }))
+            .filter((top) => top.net);
+        if (tops.length === 0) return;
+        const rows = [];
+        let open = 0;
+        for (const { cell, net } of tops) {
+            const labels = instanceLabels(net, cells);
+            if (net.truncated) {
+                rows.push({ text: `${cell.name}: too many placements to match`, inert: true });
+                continue;
+            }
+            const { edges, unconnected } = connectivityEdges(net, cells);
+            const prefix = tops.length > 1 ? `${cell.name}: ` : "";
+            for (const edge of edges) {
+                const via = edge.via.map((i) => labels[i]);
+                const placements = [edge.a.instance, ...(edge.b ? [edge.b.instance] : []), ...edge.via]
+                    .filter((i) => i >= 0);
+                // A shortened cell name is spelled out in full in the tooltip.
+                const cellNames = [edge.a, edge.b]
+                    .filter((end) => end && end.instance >= 0 && !net.instances[end.instance].name)
+                    .map((end) => cells[net.instances[end.instance].cell])
+                    .filter((c) => c && !labels.includes(c.name))
+                    .map((c) => `\n${c.name}`);
+                rows.push({
+                    text: `${prefix}${endLabel(net, labels, edge.a)} ↔ ${endLabel(net, labels, edge.b)}`,
+                    title: (via.length ? `Through ${via.length} routing placement${via.length === 1 ? "" : "s"}: ` +
+                        `${via.join(", ")}` : "Port to port") + [...new Set(cellNames)].join(""),
+                    boxes: placements.map((i) => net.instances[i].box)
+                });
+            }
+            for (const end of unconnected) {
+                open++;
+                rows.push({
+                    text: `${prefix}${endLabel(net, labels, end)} (unconnected)`,
+                    title: "A port that meets no other port",
+                    boxes: end.instance >= 0 ? [net.instances[end.instance].box] : []
+                });
+            }
+        }
+        const connected = rows.filter((row) => !row.inert && !/\(unconnected\)$/.test(row.text)).length;
+        connectionsFolder = gui.addFolder(`Connections (${connected})`);
+        connectionsFolder.domElement.title = "How the top cell's placements connect, from where their ports " +
+            "meet. Straights, bends and tapers between two parts are folded into one row" +
+            (open ? `; ${open} port${open === 1 ? "" : "s"} meet nothing` : "");
+        connectionsFolder.close();
+        for (const row of rows.slice(0, MAX_CONNECTION_ROWS)) {
+            if (row.inert) {
+                connectionsFolder.add({ n: () => {} }, "n").name(row.text).domElement.classList.add("marker-more-row");
+                continue;
+            }
+            const controller = connectionsFolder.add({
+                show: () => {
+                    const boxes = row.boxes.filter((b) => b && b[0] <= b[2])
+                        .map(([minX, minY, maxX, maxY]) => ({ minX, minY, maxX, maxY }));
+                    syncConnectionHighlight(boxes);
+                }
+            }, "show").name(row.text);
+            controller.domElement.title = `${row.title}. Click to outline the placements it runs through`;
+        }
+        if (rows.length > MAX_CONNECTION_ROWS) {
+            connectionsFolder.add({ m: () => {} }, "m").name(`… ${rows.length - MAX_CONNECTION_ROWS} more`)
+                .domElement.classList.add("marker-more-row");
+        }
+    }
+
+    // A connection's placements, outlined with the hierarchy's dashed boxes
+    // and framed.
+    function syncConnectionHighlight(boxes) {
+        modulePromise.then((Module) => {
+            if (boxes.length === 0) {
+                Module.clearCellHighlight();
+                return;
+            }
+            const flat = [];
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            for (const b of boxes) {
+                flat.push(b.minX, b.minY, b.maxX, b.maxY);
+                minX = Math.min(minX, b.minX);
+                minY = Math.min(minY, b.minY);
+                maxX = Math.max(maxX, b.maxX);
+                maxY = Math.max(maxY, b.maxY);
+            }
+            Module.setCellHighlight(flat);
+            Module.zoomToBox(minX, minY, maxX, maxY);
+        });
     }
 
     function renderPortsPanel(ports, hierarchy) {

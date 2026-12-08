@@ -65,6 +65,7 @@ struct nth<1, gdstk::Vec2> {
 #include "kfactory_ports.hpp"
 #include "layout_reader.hpp"
 #include "fill_patterns.hpp"
+#include "netlist.hpp"
 #include "lyp_util.hpp"
 #include "shaders.hpp"
 #include "stroke_font.hpp"
@@ -5218,6 +5219,90 @@ val hier_xform_to_val(const Affine2D& t) {
     return out;
 }
 
+// The name a layout gives a reference: the string in its property 0, which
+// is where the common Python layout tools store an instance's name, in GDSII
+// and OASIS alike. "" for none.
+std::string instance_name_of(const Property* props) {
+    for (const Property* p = props; p; p = p->next) {
+        if (!p->name || strcmp(p->name, "S_GDS_PROPERTY") != 0) continue;
+        const PropertyValue* attr = p->value;
+        if (!attr || attr->type != PropertyType::UnsignedInteger || attr->unsigned_integer != 0) continue;
+        const PropertyValue* text = attr->next;
+        if (!text || text->type != PropertyType::String) continue;
+        std::string name((const char*)text->bytes, text->count);
+        while (!name.empty() && name.back() == '\0') name.pop_back();
+        return name;
+    }
+    return "";
+}
+
+// Placements a cell's connectivity matches at most; past it the cell's
+// netlist lists no connections (see netlist::encode's `truncated`).
+constexpr size_t kMaxNetlistInstances = 5000;
+
+// A cell's connectivity from its placements' ports (see netlist.hpp), as
+// JSON, or "" when none of its placements has ports.
+std::string cell_netlist(Cell* cell, const std::unordered_map<Cell*, std::vector<netlist::Port>>& net_ports,
+                         const std::unordered_map<Cell*, int>& cell_index,
+                         const std::unordered_map<Cell*, HierBox>& boxes, double tolerance) {
+    std::vector<netlist::Instance> instances;
+    bool truncated = false;
+    for (uint64_t r = 0; r < cell->reference_array.count && !truncated; r++) {
+        Reference* ref = cell->reference_array[r];
+        if (ref->type != ReferenceType::Cell || ref->cell == nullptr) continue;
+        auto ports = net_ports.find(ref->cell);
+        auto index = cell_index.find(ref->cell);
+        if (ports == net_ports.end() || index == cell_index.end()) continue;
+        const uint64_t count = ref->repetition.get_count();
+        if (count == 0 && ref->repetition.type != RepetitionType::None) continue;
+        if (instances.size() + std::max<uint64_t>(count, 1) > kMaxNetlistInstances) {
+            truncated = true;
+            break;
+        }
+        Vec2 zero = {0, 0};
+        Array<Vec2> offsets = {};
+        if (ref->repetition.type != RepetitionType::None) {
+            ref->repetition.get_offsets(offsets);
+        } else {
+            offsets.count = 1;
+            offsets.items = &zero;
+        }
+        const std::string name = instance_name_of(ref->properties);
+        auto child_box = boxes.find(ref->cell);
+        for (uint64_t k = 0; k < offsets.count; k++) {
+            const Affine2D t = reference_placement(ref, offsets[k]);
+            netlist::Instance inst;
+            inst.cell = index->second;
+            // An array's copies share the reference's name: [col,row] or
+            // [k] in the viewer tells them apart.
+            inst.name = name;
+            const double xform[6] = {t.a, t.b, t.c, t.d, t.tx, t.ty};
+            std::copy(xform, xform + 6, inst.xform);
+            if (child_box != boxes.end() && child_box->second.valid()) {
+                const HierBox& b = child_box->second;
+                HierBox placed;
+                placed.add(t.apply_point({b.min_x, b.min_y}));
+                placed.add(t.apply_point({b.max_x, b.min_y}));
+                placed.add(t.apply_point({b.max_x, b.max_y}));
+                placed.add(t.apply_point({b.min_x, b.max_y}));
+                inst.box[0] = placed.min_x;
+                inst.box[1] = placed.min_y;
+                inst.box[2] = placed.max_x;
+                inst.box[3] = placed.max_y;
+            }
+            inst.ports = &ports->second;
+            instances.push_back(std::move(inst));
+        }
+        if (ref->repetition.type != RepetitionType::None) offsets.clear();
+    }
+    if (instances.empty()) return "";
+    auto own = net_ports.find(cell);
+    const std::vector<netlist::Port>* own_ports = own != net_ports.end() ? &own->second : nullptr;
+    netlist::Result result;
+    if (!truncated) result = netlist::connect(instances, own_ports, tolerance);
+    return netlist::encode(instances, own_ports, result, truncated);
+}
+
 // Builds the whole tree payload: a flat cells[] array (children reference each
 // other by index into it, so a shared cell is described once however many
 // parents place it) plus the indices of the cells rendered at top level.
@@ -5270,6 +5355,17 @@ val build_hierarchy(Library& lib, const std::vector<Cell*>& roots, const kfactor
     // Library-wide placement-transform budget, spent by the rows below in the
     // order the cells appear in the file (see kMaxHierarchyPlacements).
     uint64_t placements_left = kMaxHierarchyPlacements;
+
+    // Every annotated cell's ports as the connectivity reads them, and how
+    // close two ports have to be to meet: a database unit and a half.
+    std::unordered_map<Cell*, std::vector<netlist::Port>> net_ports;
+    for (const auto& [port_cell, defs] : ports.by_cell) {
+        std::vector<netlist::Port>& list = net_ports[const_cast<Cell*>(port_cell)];
+        for (const kfactory_ports::PortDef& d : defs) {
+            list.push_back({d.name, d.type, d.x, d.y, d.angle_deg, d.width});
+        }
+    }
+    const double net_tolerance = lib.unit > 0.0 ? 1.5 * lib.precision / lib.unit : 1.5e-3;
 
     val cells = val::array();
     for (uint64_t i = 0; i < lib.cell_array.count; i++) {
@@ -5412,6 +5508,12 @@ val build_hierarchy(Library& lib, const std::vector<Cell*>& roots, const kfactor
                 port_list.call<void>("push", entry);
             }
             cell_entry.set("ports", port_list);
+        }
+        // How its placements connect, from where their ports meet (see
+        // netlist.hpp): JSON, and only on a cell whose placements have ports.
+        if (!net_ports.empty() && !gds_common::is_metadata_cell(cell)) {
+            std::string net = cell_netlist(cell, net_ports, cell_index, boxes, net_tolerance);
+            if (!net.empty()) cell_entry.set("netlist", net);
         }
         cells.call<void>("push", cell_entry);
     }
