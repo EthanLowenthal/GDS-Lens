@@ -9,6 +9,8 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-09
+
 ### Changed
 
 - Fills are drawn with small pixel patterns instead of computed hatch lines:
