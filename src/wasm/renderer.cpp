@@ -64,6 +64,7 @@ struct nth<1, gdstk::Vec2> {
 #include "property_json.hpp"
 #include "kfactory_ports.hpp"
 #include "layout_reader.hpp"
+#include "fill_patterns.hpp"
 #include "lyp_util.hpp"
 #include "shaders.hpp"
 #include "stroke_font.hpp"
@@ -210,8 +211,12 @@ struct LayerBuffer {
     uint32_t polygon_count = 0;
     std::array<float, 4> fill_color{};
     std::array<float, 4> frame_color{};
-    float hatch_angle = 0.0f;
-    float pattern_type = 0.0f;  // see kFragmentShaderSrc's patternType branches
+    // The fill pattern: an index into g_patterns (= a layer of the pattern
+    // texture array), its .lyp name ("I5", "C0") for the layer list, and how
+    // many rows it is shifted down (see kFragmentShaderSrc).
+    int pattern = 0;
+    std::string pattern_name;
+    int pattern_shift = 0;
     bool visible = true;
     // Union of every polygon's bbox on this layer, so draw_frame can skip
     // the whole layer with one check instead of scanning every polygon when
@@ -276,6 +281,8 @@ struct LypEntry {
     bool has_frame = false;
     bool visible = true;
     int order = 0;
+    // The entry's <dither-pattern>, as written ("I5", "C0"); empty for none.
+    std::string pattern;
 };
 
 GLuint g_program = 0;
@@ -288,11 +295,11 @@ GLint g_loc_resolution = -1;
 GLint g_loc_color = -1;
 GLint g_loc_offset = -1;
 GLint g_loc_zoom = -1;
-GLint g_loc_use_hatch = -1;
-GLint g_loc_pattern_type = -1;
-GLint g_loc_hatch_angle = -1;
-GLint g_loc_hatch_spacing = -1;
-GLint g_loc_hatch_width = -1;
+GLint g_loc_use_pattern = -1;
+GLint g_loc_pattern_layer = -1;
+GLint g_loc_pattern_size = -1;
+GLint g_loc_pattern_shift = -1;
+GLint g_loc_pattern_phase = -1;
 
 // Frame-time readout for the stats overlay: EMA of the delta between
 // consecutive requestAnimationFrame timestamps. Only meaningful while frames
@@ -312,10 +319,11 @@ GLint g_mask_loc_zoom = -1;
 GLuint g_comp_program = 0;
 GLint g_comp_loc_fill_color = -1;
 GLint g_comp_loc_frame_color = -1;
-GLint g_comp_loc_pattern_type = -1;
-GLint g_comp_loc_hatch_angle = -1;
-GLint g_comp_loc_hatch_spacing = -1;
-GLint g_comp_loc_hatch_width = -1;
+GLint g_comp_loc_use_pattern = -1;
+GLint g_comp_loc_pattern_layer = -1;
+GLint g_comp_loc_pattern_size = -1;
+GLint g_comp_loc_pattern_shift = -1;
+GLint g_comp_loc_pattern_phase = -1;
 GLint g_comp_loc_show_fill = -1;
 GLint g_comp_loc_mask_scale = -1;
 GLuint g_mask_fbo = 0;
@@ -366,6 +374,7 @@ float g_cache_pan_y = 0.0f;
 // hooked into every setter, so a toggle that changes what a layer looks like
 // cannot leave a stale image behind by being forgotten here.
 bool g_cache_infill = false;
+bool g_cache_solid_fill = false;
 // Bumped where geometry, visibility or colour changes -- the things there is
 // no single value to compare.
 uint64_t g_layer_epoch = 0;
@@ -491,12 +500,24 @@ constexpr float kGridHalfWidthPx = 0.15f;
 constexpr float kGridAlphaDark = 0.09f;
 constexpr float kGridAlphaLight = 0.13f;
 
-// Constant pixel pitch for every layer's pattern -- only the angle and
-// pattern kind vary per layer (see pattern_for_layer) so stacked layers
-// stay visually distinguishable from each other.
-constexpr float kHatchSpacingPx = 10.0f;
-constexpr float kHatchHalfWidthPx = 0.25f;
-constexpr int kPatternTypeCount = 4;  // diagonal, cross-hatch, dots, grid
+// Screen pixels the view rect is padded by on each side (see view_rect_for).
+constexpr float kViewPadPx = 10.0f;
+
+// Every fill pattern the shader can draw, in texture-array order: the
+// built-in set (fill_patterns::builtins(), so index n is "In"), then the
+// current .lyp's own patterns. g_lyp_custom_patterns maps a custom pattern's
+// number (the n of "Cn") to its index here. Rebuilt by upload_fill_patterns.
+std::vector<fill_patterns::Pattern> g_patterns;
+std::unordered_map<int, int> g_lyp_custom_patterns;
+// The current .lyp's <custom-dither-pattern>s as (number, bitmap), in file
+// order; cleared and refilled by loadLypText.
+std::vector<std::pair<int, fill_patterns::Pattern>> g_lyp_custom_list;
+// The texture array holding g_patterns, bound to kPatternTextureUnit.
+GLuint g_pattern_tex = 0;
+constexpr int kPatternTextureUnit = 1;
+// Added to gl_FragCoord before a pattern is tiled (see kFragmentShaderSrc):
+// large enough that subtracting the layer cache's margin leaves it positive.
+constexpr int kPatternPhase = 1 << 14;
 
 std::vector<LayerBuffer> g_layers;
 std::unordered_map<uint64_t, LypEntry> g_lyp_info;
@@ -746,9 +767,22 @@ bool g_frame_requested = false;
 // calls against a context that no longer exists.
 long g_frame_handle = 0;
 
-// Toggles the hatched polygon fill (the "infill") on/off for every layer at
-// once -- see draw_frame and setShowInfill. Outlines are unaffected.
+// Toggles the polygon fill (the "infill") on/off for every layer at once --
+// see draw_frame and setShowInfill. Outlines are unaffected.
 bool g_show_infill = false;
+// With the fill on: a flat translucent fill instead of each layer's pattern
+// (the Display panel's Fill: Solid). See setSolidFill.
+bool g_solid_fill = false;
+// Solid mode draws the fill color a quarter more opaque than its stored
+// alpha (0.4 -> 0.5 for an auto color): at the stored alpha a flat fill
+// reads washed out over the light background. Hatch keeps the stored alpha,
+// which its shader scales on its own.
+constexpr float kSolidFillAlphaScale = 1.25f;
+
+std::array<float, 4> solid_fill_color(std::array<float, 4> color) {
+    if (g_solid_fill) color[3] = std::min(color[3] * kSolidFillAlphaScale, 1.0f);
+    return color;
+}
 
 // Merge-overlaps mode: when on, each layer draws as the union of its polygons
 // (screen-space coverage mask + composite pass, see draw_layer_merged) so
@@ -996,6 +1030,42 @@ bool g_gl_ready = false;
 // explicitly rather than waiting for the canvas to be collected.
 EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_ctx = 0;
 
+// Rebuilds g_patterns from the built-in set plus the .lyp's own patterns and,
+// once the GL context exists, uploads them into the pattern texture array:
+// one R8 layer per pattern, each kMaxSize square with the pattern in its
+// top-left corner (the shader tiles only the pattern's own width and height).
+// Runs at init and whenever a .lyp is loaded or unloaded.
+void upload_fill_patterns() {
+    g_patterns = fill_patterns::builtins();
+    g_lyp_custom_patterns.clear();
+    for (const auto& [number, pattern] : g_lyp_custom_list) {
+        g_lyp_custom_patterns[number] = (int)g_patterns.size();
+        g_patterns.push_back(pattern);
+    }
+    if (!g_pattern_tex) return;
+
+    constexpr int kSide = fill_patterns::kMaxSize;
+    std::vector<uint8_t> texels(g_patterns.size() * kSide * kSide);
+    for (size_t i = 0; i < g_patterns.size(); i++) {
+        const auto& bits = g_patterns[i].bits;
+        for (int k = 0; k < kSide * kSide; k++) texels[i * kSide * kSide + k] = bits[k] ? 255 : 0;
+    }
+    // Rows of kSide bytes are already 4-byte aligned, so the default unpack
+    // alignment holds.
+    glActiveTexture(GL_TEXTURE0 + kPatternTextureUnit);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, g_pattern_tex);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_R8, kSide, kSide, (GLsizei)g_patterns.size(), 0, GL_RED,
+                 GL_UNSIGNED_BYTE, texels.data());
+    // texelFetch ignores filtering, but the texture still has to be complete:
+    // the default minification filter wants mipmaps, and without them every
+    // fetch reads zero.
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
+    // Everything else binds its textures on unit 0 without selecting it.
+    glActiveTexture(GL_TEXTURE0);
+}
+
 bool init_gl() {
     EmscriptenWebGLContextAttributes attrs;
     emscripten_webgl_init_context_attributes(&attrs);
@@ -1016,11 +1086,13 @@ bool init_gl() {
     g_loc_color = glGetUniformLocation(g_program, "u_color");
     g_loc_offset = glGetUniformLocation(g_program, "u_offset");
     g_loc_zoom = glGetUniformLocation(g_program, "u_zoom");
-    g_loc_use_hatch = glGetUniformLocation(g_program, "u_useHatch");
-    g_loc_pattern_type = glGetUniformLocation(g_program, "u_patternType");
-    g_loc_hatch_angle = glGetUniformLocation(g_program, "u_hatchAngle");
-    g_loc_hatch_spacing = glGetUniformLocation(g_program, "u_hatchSpacing");
-    g_loc_hatch_width = glGetUniformLocation(g_program, "u_hatchWidth");
+    g_loc_use_pattern = glGetUniformLocation(g_program, "u_usePattern");
+    g_loc_pattern_layer = glGetUniformLocation(g_program, "u_patternLayer");
+    g_loc_pattern_size = glGetUniformLocation(g_program, "u_patternSize");
+    g_loc_pattern_shift = glGetUniformLocation(g_program, "u_patternShift");
+    g_loc_pattern_phase = glGetUniformLocation(g_program, "u_patternPhase");
+    glUseProgram(g_program);
+    glUniform1i(glGetUniformLocation(g_program, "u_patterns"), kPatternTextureUnit);
 
     glGenVertexArrays(1, &g_vao);
     glBindVertexArray(g_vao);
@@ -1053,14 +1125,19 @@ bool init_gl() {
     g_comp_program = link_program(shaders::kCompositeVertexShaderSrc, shaders::kCompositeFragmentShaderSrc);
     g_comp_loc_fill_color = glGetUniformLocation(g_comp_program, "u_fillColor");
     g_comp_loc_frame_color = glGetUniformLocation(g_comp_program, "u_frameColor");
-    g_comp_loc_pattern_type = glGetUniformLocation(g_comp_program, "u_patternType");
-    g_comp_loc_hatch_angle = glGetUniformLocation(g_comp_program, "u_hatchAngle");
-    g_comp_loc_hatch_spacing = glGetUniformLocation(g_comp_program, "u_hatchSpacing");
-    g_comp_loc_hatch_width = glGetUniformLocation(g_comp_program, "u_hatchWidth");
+    g_comp_loc_use_pattern = glGetUniformLocation(g_comp_program, "u_usePattern");
+    g_comp_loc_pattern_layer = glGetUniformLocation(g_comp_program, "u_patternLayer");
+    g_comp_loc_pattern_size = glGetUniformLocation(g_comp_program, "u_patternSize");
+    g_comp_loc_pattern_shift = glGetUniformLocation(g_comp_program, "u_patternShift");
+    g_comp_loc_pattern_phase = glGetUniformLocation(g_comp_program, "u_patternPhase");
     g_comp_loc_show_fill = glGetUniformLocation(g_comp_program, "u_showFill");
     g_comp_loc_mask_scale = glGetUniformLocation(g_comp_program, "u_maskScale");
     glUseProgram(g_comp_program);
     glUniform1i(glGetUniformLocation(g_comp_program, "u_mask"), 0);
+    glUniform1i(glGetUniformLocation(g_comp_program, "u_patterns"), kPatternTextureUnit);
+
+    glGenTextures(1, &g_pattern_tex);
+    upload_fill_patterns();
 
     // Reprojects the cached layer render under a moved camera (see the
     // g_cache_* declarations). Its storage is allocated in resize_canvas,
@@ -1208,31 +1285,57 @@ std::array<float, 4> default_color(uint32_t layer, uint32_t datatype) {
     return {r, g, b, 0.8f};
 }
 
-// Spreads layers across the 4 pattern kinds and 6 hatch angles
-// (0/30/60/90/120/150 degrees) so adjacent layer numbers -- which is how
-// overlapping layers are usually numbered in real GDS decks -- don't end up
-// looking like the same pattern. Angle is ignored by the dot/grid kinds
-// (they're already rotation-symmetric-ish), but assigning one anyway keeps
-// this a single deterministic function of the layer number.
-void pattern_for_layer(uint32_t layer, uint32_t datatype, float& out_pattern_type, float& out_angle) {
-    constexpr float kPi = 3.14159265358979323846f;
-    // Same datatype-0-preserving seed as default_color, so distinct datatypes
-    // on one layer number also get distinguishable hatch patterns.
-    uint32_t seed = layer + datatype * 97u;
-    out_pattern_type = (float)(seed % kPatternTypeCount);
-    uint32_t angle_index = (seed / kPatternTypeCount) % 6;
-    out_angle = (float)angle_index * (kPi / 6.0f);
+// The fill pattern a layer draws with: the one its .lyp entry names, if that
+// names a pattern that exists, else one from the automatic cycle. The
+// automatic choice depends only on the layer and datatype, so a layer keeps
+// its pattern from one file to the next and in both halves of a comparison,
+// and consecutive layer numbers -- which is how overlapping layers are
+// usually numbered -- always differ. The row shift separates two layers that
+// land on the same pattern: a .lyp entry's position in the file, or a value
+// derived from the same seed.
+void resolve_layer_pattern(LayerBuffer& layer, const LypEntry* entry) {
+    const uint32_t seed = layer.layer + layer.datatype * 97u;
+    int index = -1;
+    std::string name;
+    if (entry && entry->pattern.size() > 1) {
+        char kind = entry->pattern[0];
+        char* end = nullptr;
+        long n = strtol(entry->pattern.c_str() + 1, &end, 10);
+        if (end && *end == '\0' && n >= 0) {
+            if (kind == 'I' && n < fill_patterns::builtin_count()) {
+                index = (int)n;
+            } else if (kind == 'C') {
+                auto it = g_lyp_custom_patterns.find((int)n);
+                if (it != g_lyp_custom_patterns.end()) index = it->second;
+            }
+            if (index >= 0) name = entry->pattern;
+        }
+    }
+    if (index < 0) {
+        index = fill_patterns::auto_pattern(seed);
+        name = "I" + std::to_string(index);
+    }
+    layer.pattern = index;
+    layer.pattern_name = name;
+    layer.pattern_shift = entry ? entry->order : (int)(seed % 16u);
 }
 
-// Resolves a layer's fill/frame color + hatch pattern from g_lyp_info (falling
+// The bitmap a layer's fill draws with. The index is checked because a .lyp
+// reload can shrink g_patterns before every layer has been re-resolved.
+const fill_patterns::Pattern& pattern_of(const LayerBuffer& layer) {
+    if (layer.pattern >= 0 && layer.pattern < (int)g_patterns.size()) return g_patterns[layer.pattern];
+    return g_patterns[1];  // "I1", hollow
+}
+
+// Resolves a layer's fill/frame color + fill pattern from g_lyp_info (falling
 // back to the hash color above for layers with no .lyp entry, or for the
 // half of a fill/frame pair that's missing from the entry). Deliberately does
 // not touch layer.visible: a theme switch recolors through here (the fallback
 // palette depends on the theme), and resetting visibility would throw away
 // every layer checkbox the user had set.
 void resolve_layer_colors(LayerBuffer& layer) {
-    pattern_for_layer(layer.layer, layer.datatype, layer.pattern_type, layer.hatch_angle);
     auto it = g_lyp_info.find(layer.tag());
+    resolve_layer_pattern(layer, it == g_lyp_info.end() ? nullptr : &it->second);
     if (it == g_lyp_info.end()) {
         std::array<float, 4> base = default_color(layer.layer, layer.datatype);
         layer.fill_color = {base[0], base[1], base[2], 0.4f};
@@ -1826,7 +1929,7 @@ void append_snap_marker(std::vector<float>& verts, float x, float y) {
 // Draws every ruler -- the finished ones and the one being placed -- plus the
 // snap indicator, in one call. Reuses the layer shader: the instance
 // attributes' generic identity values (see init_gl) pass positions through, and
-// u_useHatch=0 gives a solid line. The VBO is small and re-uploaded whenever
+// u_usePattern=0 gives a solid line. The VBO is small and re-uploaded whenever
 // anything moves.
 void draw_measure_line() {
     std::vector<float> verts;
@@ -1844,7 +1947,7 @@ void draw_measure_line() {
     glEnableVertexAttribArray(g_loc_position);
     glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glUniform4f(g_loc_color, g_ink_color[0], g_ink_color[1], g_ink_color[2], 0.95f);
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     glDrawArrays(GL_LINES, 0, (GLsizei)(verts.size() / 2));
 }
 
@@ -1921,7 +2024,7 @@ void draw_edge_measurements() {
     if (!g_edge_vbo) glGenBuffers(1, &g_edge_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, g_edge_vbo);
     glEnableVertexAttribArray(g_loc_position);
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     auto draw = [](const std::vector<float>& verts, const std::array<float, 3>& rgb, float alpha) {
         if (verts.empty()) return;
         buffer_data_tracked(GL_ARRAY_BUFFER, g_edge_vbo, (GLsizeiptr)(verts.size() * sizeof(float)), verts.data(),
@@ -2119,7 +2222,7 @@ void build_marker_ticks() {
 // Draws the marker overlay. Called from draw_frame after the layer loop
 // (above all layers, below the ruler) with g_program active and the camera
 // uniforms already set; like draw_measure_line, the instance attributes'
-// generic identity values pass positions through and u_useHatch=0 gives
+// generic identity values pass positions through and u_usePattern=0 gives
 // solid color.
 void draw_markers() {
     if (!markers_present()) return;
@@ -2129,7 +2232,7 @@ void draw_markers() {
         g_markers_dirty = false;
     }
 
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     auto draw = [](GLuint vbo, GLenum mode, GLsizei count, float r, float g, float b, float a) {
         if (!vbo || count == 0) return;
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
@@ -2166,16 +2269,15 @@ struct ViewRect {
 };
 
 // World-space extent of the current viewport, derived from the same
-// pan/zoom the vertex shader applies (see kVertexShaderSrc). Padded by one
-// hatch spacing so screen-space fill patterns (computed from gl_FragCoord,
-// not world position) don't visibly pop at the edge of the view as a
-// polygon crosses the cull boundary.
+// pan/zoom the vertex shader applies (see kVertexShaderSrc). Padded by a few
+// pixels so a polygon is drawn slightly before it crosses into view, rather
+// than appearing exactly at the edge.
 // The world rectangle a `width` x `height` pixel render at the current camera
 // covers. The canvas is the usual one; the layer cache is rendered over a
 // larger extent than the canvas and has to cull against that instead.
 ViewRect view_rect_for(int width, int height) {
-    float half_w = (float)width * 0.5f / g_zoom + kHatchSpacingPx;
-    float half_h = (float)height * 0.5f / g_zoom + kHatchSpacingPx;
+    float half_w = (float)width * 0.5f / g_zoom + kViewPadPx;
+    float half_h = (float)height * 0.5f / g_zoom + kViewPadPx;
     return {g_pan_x - half_w, g_pan_x + half_w, g_pan_y - half_h, g_pan_y + half_h};
 }
 
@@ -2448,7 +2550,7 @@ void draw_ports() {
 
     // Bars, shafts and heads with the layer program (camera uniforms already
     // set for this frame), one color per type.
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     for (size_t t = 0; t < verts.size(); t++) {
         if (verts[t].empty()) continue;
         if (!g_port_vbo) glGenBuffers(1, &g_port_vbo);
@@ -2827,7 +2929,7 @@ void draw_grid() {
 // plain coverage -- the union of the layer's polygons, computed by the
 // rasterizer instead of CPU polygon booleans. Pass 2 draws one fullscreen
 // triangle that turns that mask into pixels: frame color along the coverage
-// boundary, hatch fill inside, discard outside (see
+// boundary, pattern fill inside, discard outside (see
 // kCompositeFragmentShaderSrc). Alpha blending on the canvas is per-pass-2-
 // fragment, so merged layers stack against other layers exactly like normal
 // ones. Coverage comes from the triangulated fill data, so polygons that
@@ -2927,14 +3029,16 @@ void draw_layer_merged(const LayerBuffer& layer) {
     glEnable(GL_BLEND);
     glUseProgram(g_comp_program);
     glUniform1i(g_comp_loc_mask_scale, g_mask_scale);
-    const std::array<float, 4> comp_fill = slot_color(layer, layer.fill_color);
+    const std::array<float, 4> comp_fill = solid_fill_color(slot_color(layer, layer.fill_color));
     const std::array<float, 4> comp_frame = slot_color(layer, layer.frame_color);
     glUniform4fv(g_comp_loc_fill_color, 1, comp_fill.data());
     glUniform4fv(g_comp_loc_frame_color, 1, comp_frame.data());
-    glUniform1f(g_comp_loc_pattern_type, layer.pattern_type);
-    glUniform1f(g_comp_loc_hatch_angle, layer.hatch_angle);
-    glUniform1f(g_comp_loc_hatch_spacing, kHatchSpacingPx);
-    glUniform1f(g_comp_loc_hatch_width, kHatchHalfWidthPx);
+    const fill_patterns::Pattern& pattern = pattern_of(layer);
+    glUniform1f(g_comp_loc_use_pattern, g_solid_fill ? 0.0f : 1.0f);
+    glUniform1i(g_comp_loc_pattern_layer, layer.pattern);
+    glUniform2i(g_comp_loc_pattern_size, pattern.width, pattern.height);
+    glUniform1i(g_comp_loc_pattern_shift, layer.pattern_shift);
+    glUniform2i(g_comp_loc_pattern_phase, kPatternPhase, kPatternPhase);
     glUniform1f(g_comp_loc_show_fill, g_show_infill ? 1.0f : 0.0f);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_mask_tex);
@@ -3050,7 +3154,7 @@ void draw_diff_highlight() {
 // a cell, while you look at one) cost four comparisons.
 //
 // The rect is computed here rather than taken from current_view_rect() because
-// that one pads by a *world* distance (it exists for the hatch patterns), which
+// that one pads by a *world* distance (a fixed pixel count divided by zoom), which
 // at a high zoom is an arbitrarily large number of pixels -- and it's precisely
 // a pixel-sized viewport that bounds the dash count. Two dash periods of pad
 // keeps a dash straddling the edge from popping.
@@ -3186,7 +3290,7 @@ void draw_highlight_quads(const std::vector<float>& verts) {
     glEnableVertexAttribArray(g_loc_position);
     glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glUniform4f(g_loc_color, g_highlight_color[0], g_highlight_color[1], g_highlight_color[2], 0.95f);
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 2));
 }
 
@@ -3200,7 +3304,7 @@ void draw_highlight_quads(const std::vector<float>& verts) {
 // the same weight and rhythm at every scale rather than turning into geometry
 // the closer you get.
 //
-// Like draw_measure_line it reuses the layer shader with u_useHatch=0 and
+// Like draw_measure_line it reuses the layer shader with u_usePattern=0 and
 // re-uploads its vertices every frame: they're a function of the camera, and
 // off-screen boxes and their dashes are skipped before they cost anything, so
 // what's built is bounded by the viewport rather than by the selection.
@@ -3306,7 +3410,7 @@ void draw_goto_flash(double now_ms) {
     glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
     glUniform4f(g_loc_color, g_highlight_color[0], g_highlight_color[1], g_highlight_color[2],
                 0.95f * fade);
-    glUniform1f(g_loc_use_hatch, 0.0f);
+    glUniform1f(g_loc_use_pattern, 0.0f);
     glDrawArrays(GL_LINES, 0, (GLsizei)(verts.size() / 2));
 }
 
@@ -3367,12 +3471,13 @@ void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_d
         // kVertexShaderSrc). Pointing the attributes at that affine buffer is
         // part of the batch's VAO, so binding it is the whole setup.
         if (g_show_infill) {
-            glUniform4fv(g_loc_color, 1, fill_color.data());
-            glUniform1f(g_loc_use_hatch, 1.0f);
-            glUniform1f(g_loc_pattern_type, layer.pattern_type);
-            glUniform1f(g_loc_hatch_angle, layer.hatch_angle);
-            glUniform1f(g_loc_hatch_spacing, kHatchSpacingPx);
-            glUniform1f(g_loc_hatch_width, kHatchHalfWidthPx);
+            const std::array<float, 4> drawn_fill = solid_fill_color(fill_color);
+            glUniform4fv(g_loc_color, 1, drawn_fill.data());
+            const fill_patterns::Pattern& pattern = pattern_of(layer);
+            glUniform1f(g_loc_use_pattern, g_solid_fill ? 0.0f : 1.0f);
+            glUniform1i(g_loc_pattern_layer, layer.pattern);
+            glUniform2i(g_loc_pattern_size, pattern.width, pattern.height);
+            glUniform1i(g_loc_pattern_shift, layer.pattern_shift);
             if (layer.fill_vao) {
                 // Fill vertices are triangles laid back-to-back with no
                 // loop-closing constraint, so the whole layer draws correctly
@@ -3390,7 +3495,7 @@ void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_d
         }
 
         glUniform4fv(g_loc_color, 1, frame_color.data());
-        glUniform1f(g_loc_use_hatch, 0.0f);
+        glUniform1f(g_loc_use_pattern, 0.0f);
         if (layer.outline_vao && layer.outline_index_count) {
             // outline_ebo holds every polygon's boundary as explicit edge
             // pairs (see upload_geometry), so this one glDrawElements call
@@ -3426,6 +3531,12 @@ void render_layer_cache(uint64_t* polys, int* layers, uint64_t* draws) {
     glUniform2f(g_loc_resolution, (float)g_cache_width, (float)g_cache_height);
     glUniform2f(g_loc_offset, g_pan_x, g_pan_y);
     glUniform1f(g_loc_zoom, g_zoom);
+    // The cache's pixels are the canvas's shifted by its margin (see
+    // kCacheFragmentShaderSrc), so the pattern is shifted back by the same
+    // amount: a settled frame then puts every pattern pixel exactly where a
+    // direct draw would.
+    glUniform2i(g_loc_pattern_phase, kPatternPhase - (g_cache_width - g_canvas_width) / 2,
+                kPatternPhase - (g_cache_height - g_canvas_height) / 2);
     draw_layers(view_rect_for(g_cache_width, g_cache_height), polys, layers, draws);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, g_canvas_width, g_canvas_height);
@@ -3436,6 +3547,7 @@ void render_layer_cache(uint64_t* polys, int* layers, uint64_t* draws) {
     g_cache_pan_y = g_pan_y;
     g_cache_epoch = g_layer_epoch;
     g_cache_infill = g_show_infill;
+    g_cache_solid_fill = g_solid_fill;
     for (int i = 0; i < kSlotCount; i++) g_cache_slot_alpha[i] = g_slot_alpha[i];
     g_cache_stat_polygons = *polys;
     g_cache_stat_layers = *layers;
@@ -3516,6 +3628,7 @@ bool draw_frame(double time, void* /*userData*/) {
     // leave a stale image on screen by forgetting to invalidate.
     if (g_cache_filled &&
         (g_cache_epoch != g_layer_epoch || g_cache_infill != g_show_infill ||
+         g_cache_solid_fill != g_solid_fill ||
          g_cache_slot_alpha[0] != g_slot_alpha[0] || g_cache_slot_alpha[1] != g_slot_alpha[1])) {
         g_cache_filled = false;
     }
@@ -3525,6 +3638,7 @@ bool draw_frame(double time, void* /*userData*/) {
         glUniform2f(g_loc_resolution, (float)g_canvas_width, (float)g_canvas_height);
         glUniform2f(g_loc_offset, g_pan_x, g_pan_y);
         glUniform1f(g_loc_zoom, g_zoom);
+        glUniform2i(g_loc_pattern_phase, kPatternPhase, kPatternPhase);
         draw_layers(current_view_rect(), &frame_visible_polygons, &frame_layers_drawn,
                     &frame_draw_calls);
         // What the layer pass just cost, which is what decides whether the
@@ -6749,6 +6863,11 @@ void parse_lyp_leaf(const std::string& block, const std::string& category, bool 
     std::string name_text;
     if (lyp_util::extract_tag_value(block, "name", name_text)) entry.name = lyp_util::trim(name_text);
 
+    std::string pattern_text;
+    if (lyp_util::extract_tag_value(block, "dither-pattern", pattern_text)) {
+        entry.pattern = lyp_util::trim(pattern_text);
+    }
+
     std::string visible_text;
     if (lyp_util::extract_tag_value(block, "visible", visible_text)) {
         std::string v = lyp_util::trim(visible_text);
@@ -6759,11 +6878,49 @@ void parse_lyp_leaf(const std::string& block, const std::string& category, bool 
     g_lyp_info[make_tag((uint32_t)layer_number, (uint32_t)datatype_number)] = entry;
 }
 
+// Reads every <custom-dither-pattern> in a .lyp into g_lyp_custom_list and
+// returns the text with those blocks removed, so the <name> each one carries
+// cannot be mistaken for a layer's by the scan that follows. A pattern's
+// number -- the n a layer's "Cn" refers to -- is its <order> minus one.
+std::string take_custom_patterns(const std::string& xml_text) {
+    g_lyp_custom_list.clear();
+    std::string rest;
+    size_t pos = 0;
+    while (true) {
+        size_t content = 0;
+        size_t open = lyp_util::find_open_tag(xml_text, "custom-dither-pattern", pos, content);
+        if (open == std::string::npos) break;
+        size_t close = xml_text.find("</custom-dither-pattern>", content);
+        if (close == std::string::npos) break;
+        rest += xml_text.substr(pos, open - pos);
+        pos = close + std::strlen("</custom-dither-pattern>");
+
+        std::string block = xml_text.substr(content, close - content);
+        std::string order_text;
+        if (!lyp_util::extract_tag_value(block, "order", order_text)) continue;
+        char* end = nullptr;
+        std::string trimmed = lyp_util::trim(order_text);
+        long order = strtol(trimmed.c_str(), &end, 10);
+        if (end == trimmed.c_str() || order < 1) continue;
+        std::vector<std::string> rows;
+        for (const std::string& line : lyp_util::extract_all_tag_values(block, "line")) {
+            rows.push_back(lyp_util::trim(line));
+        }
+        fill_patterns::Pattern pattern;
+        if (fill_patterns::parse_pattern_rows(rows, pattern)) {
+            g_lyp_custom_list.emplace_back((int)order - 1, pattern);
+        }
+    }
+    rest += xml_text.substr(pos);
+    return rest;
+}
+
 void loadLypText(const std::string& xml_text_in) {
     g_lyp_info.clear();
     g_lyp_order_counter = 0;
 
-    std::string xml_text = lyp_util::strip_xml_comments(xml_text_in);
+    std::string xml_text = take_custom_patterns(lyp_util::strip_xml_comments(xml_text_in));
+    upload_fill_patterns();
 
     // Multi-tab files: <layer-properties-tabs> wraps one <layer-properties>
     // element per tab. Parse only the first tab -- mirroring the usual initial
@@ -6879,6 +7036,8 @@ val getLayers() {
         obj.set("group", it != g_lyp_info.end() ? it->second.group : std::string());
         obj.set("fillColor", rgba_to_css(l->fill_color));
         obj.set("frameColor", rgba_to_css(l->frame_color));
+        // The fill pattern, by its .lyp name ("I5", "C0").
+        obj.set("pattern", l->pattern_name);
         obj.set("visible", l->visible);
         // What's actually on this layer in this file. A PDK's .lyp names a
         // hundred-odd layers and any one design uses a handful of them, so
@@ -6992,6 +7151,13 @@ val findLabels(const std::string& query_in, unsigned limit) {
 
 void setShowInfill(bool show) {
     g_show_infill = show;
+    request_redraw();
+}
+
+// Fill: Solid in the Display panel -- with the fill on, every layer is filled
+// flat in its translucent fill color instead of with its pattern.
+void setSolidFill(bool solid) {
+    g_solid_fill = solid;
     request_redraw();
 }
 
@@ -7685,6 +7851,7 @@ void destroyRenderer() {
     g_cache_tex_bytes = 0;
     g_cache_fbo = 0;
     g_cache_tex = 0;
+    g_pattern_tex = 0;
     if (g_ctx > 0) {
         emscripten_webgl_destroy_context(g_ctx);
         g_ctx = 0;
@@ -7706,6 +7873,7 @@ EMSCRIPTEN_BINDINGS(gdstk_renderer_module) {
     function("getCamera", &getCamera);
     function("setCamera", &setCamera);
     function("setShowInfill", &setShowInfill);
+    function("setSolidFill", &setSolidFill);
     function("setShowText", &setShowText);
     function("setMergeMode", &setMergeMode);
     function("setSlotAlpha", &setSlotAlpha);

@@ -9,6 +9,22 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Changed
+
+- Fills are drawn with small pixel patterns instead of computed hatch lines:
+  hatches at several angles and densities, dots, cross-hatches, grids and
+  more. Each pattern pixel lands on a whole screen pixel, so fills stay sharp,
+  and each layer's pattern is offset by a few rows so two layers with the
+  same pattern do not draw it on the same pixels.
+- A `.lyp` file's `dither-pattern` now sets the layer's fill pattern, both the
+  built-in patterns (`I0` to `I46`) and the file's own
+  `custom-dither-pattern`s (`C0`, `C1`, ...). `getLayers()` reports each
+  layer's pattern as `pattern`.
+- The Display panel's Infill checkbox is now a Fill row of buttons: None, Hatch or Solid.
+  Solid fills every layer flat and translucent, a quarter more opaque than the
+  layer's fill color. The stored Display settings gain `solidFill`; a stored
+  `showInfill` of `true` opens as Hatch.
+
 ## [1.8.0] - 2026-12-08
 
 ### Added

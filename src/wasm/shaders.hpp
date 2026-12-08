@@ -40,55 +40,48 @@ inline const char* const kVertexShaderSrc =
 // Fill polygons are stippled rather than solid-filled so that overlapping
 // layers (and whatever is drawn underneath them) stay visible through the
 // gaps -- a flat semi-transparent fill makes stacked layers blur into mud
-// once you have more than two or three on screen. Several pattern *kinds*
-// (not just one hatch angle) exist because two adjacent layers both doing
-// 45-degree lines are still hard to tell apart at a glance; the .lyp
-// stipple patterns solve the same problem the same way. Patterns are
-// computed in screen space (gl_FragCoord) rather than world space so the
-// pitch stays a constant pixel cadence regardless of zoom; world-space
-// patterns would turn into solid fill when zoomed in and disappear when
-// zoomed out. Outlines (u_useHatch=0) are unaffected.
+// once you have more than two or three on screen. Each layer gets its own
+// pattern kind and direction (see fill_patterns.hpp), because two adjacent
+// layers both doing 45-degree lines are still hard to tell apart at a glance.
+//
+// A pattern is a 1-bit bitmap, one layer of the u_patterns texture array,
+// tiled one bit per canvas pixel from gl_FragCoord: a constant on-screen
+// texture at every zoom (a world-space pattern would turn solid zoomed in and
+// vanish zoomed out), and every drawn pixel is a whole pixel, so the fill
+// stays crisp instead of being softened by anti-aliasing.
+//
+// u_patternPhase is added to the pixel before tiling. It is what keeps the
+// pattern on the same pixels when the layers are drawn into the layer cache,
+// whose pixels are offset from the canvas's by the cache's margin (see
+// render_layer_cache); it is a large positive constant everywhere so the
+// remainders below never see a negative operand, which GLSL ES leaves
+// undefined. u_patternShift moves the rows down per layer, so two layers that
+// share a pattern do not draw it on the same pixels.
+//
+// u_usePattern=0 draws u_color solid: the Solid fill mode, outlines, and
+// every overlay that reuses this program.
 inline const char* const kFragmentShaderSrc =
     "#version 300 es\n"
     "precision highp float;\n"
+    "precision highp int;\n"
+    "precision mediump sampler2DArray;\n"
     "uniform vec4 u_color;\n"
-    "uniform float u_useHatch;\n"
-    "uniform float u_patternType;\n"
-    "uniform float u_hatchAngle;\n"
-    "uniform float u_hatchSpacing;\n"
-    "uniform float u_hatchWidth;\n"
+    "uniform float u_usePattern;\n"
+    "uniform sampler2DArray u_patterns;\n"
+    "uniform int u_patternLayer;\n"
+    "uniform ivec2 u_patternSize;\n"
+    "uniform int u_patternShift;\n"
+    "uniform ivec2 u_patternPhase;\n"
     "out vec4 fragColor;\n"
-    "float lineMask(float coord, float spacing, float halfWidth) {\n"
-    "    float t = mod(coord, spacing);\n"
-    "    float d = min(t, spacing - t);\n"
-    "    float aa = fwidth(coord) * 0.5 + 0.001;\n"
-    "    return 1.0 - smoothstep(halfWidth - aa, halfWidth + aa, d);\n"
-    "}\n"
     "void main() {\n"
     "    float alpha = u_color.a;\n"
-    "    if (u_useHatch > 0.5) {\n"
-    "        float c = cos(u_hatchAngle);\n"
-    "        float s = sin(u_hatchAngle);\n"
-    "        vec2 p = gl_FragCoord.xy;\n"
-    "        float u = p.x * c + p.y * s;\n"
-    "        float v = -p.x * s + p.y * c;\n"
-    "        int patternType = int(u_patternType + 0.5);\n"
-    "        float mask;\n"
-    "        if (patternType == 0) {\n"
-    "            mask = lineMask(u, u_hatchSpacing, u_hatchWidth);\n"
-    "        } else if (patternType == 1) {\n"
-    "            mask = max(lineMask(u, u_hatchSpacing, u_hatchWidth), lineMask(v, u_hatchSpacing, u_hatchWidth));\n"
-    "        } else if (patternType == 2) {\n"
-    "            float du = mod(u, u_hatchSpacing) - u_hatchSpacing * 0.5;\n"
-    "            float dv = mod(v, u_hatchSpacing) - u_hatchSpacing * 0.5;\n"
-    "            float dist = length(vec2(du, dv));\n"
-    "            float aa = fwidth(dist) + 0.001;\n"
-    "            float dotRadius = u_hatchWidth * 1.7;\n"
-    "            mask = 1.0 - smoothstep(dotRadius - aa, dotRadius + aa, dist);\n"
-    "        } else {\n"
-    "            mask = max(lineMask(p.x, u_hatchSpacing, u_hatchWidth), lineMask(p.y, u_hatchSpacing, u_hatchWidth));\n"
-    "        }\n"
-    "        alpha = min(u_color.a * 1.4, 0.7) * mask;\n"
+    "    if (u_usePattern > 0.5) {\n"
+    "        ivec2 p = ivec2(gl_FragCoord.xy) + u_patternPhase;\n"
+    "        int column = p.x % u_patternSize.x;\n"
+    // Bitmap rows run top-down; gl_FragCoord.y runs bottom-up.
+    "        int row = u_patternSize.y - 1 - (p.y + u_patternShift) % u_patternSize.y;\n"
+    "        float bit = texelFetch(u_patterns, ivec3(column, row, u_patternLayer), 0).r;\n"
+    "        alpha = min(u_color.a * 1.4, 0.7) * bit;\n"
     "    }\n"
     "    fragColor = vec4(u_color.rgb, alpha);\n"
     "}";
@@ -157,10 +150,9 @@ inline const char* const kCacheFragmentShaderSrc =
 
 // Merge mode's composite pass: reads the layer's coverage mask and paints the
 // union boundary in the layer's frame color and the interior with the same
-// screen-space hatch patterns the normal fill path uses (duplicated from
-// kFragmentShaderSrc, with fwidth() replaced by exact analytic derivatives --
-// the pattern coords are linear in gl_FragCoord, and derivatives after a
-// discard are undefined).
+// screen-space fill pattern the normal fill path uses (the lookup is
+// duplicated from kFragmentShaderSrc; merge mode never draws through the
+// layer cache, so its phase is the canvas's own).
 //
 // Anti-aliasing comes from two things working together. First, supersampling:
 // the mask is u_maskScale (normally 2) times the canvas resolution, so edges
@@ -182,22 +174,20 @@ inline const char* const kCacheFragmentShaderSrc =
 inline const char* const kCompositeFragmentShaderSrc =
     "#version 300 es\n"
     "precision highp float;\n"
+    "precision highp int;\n"
+    "precision mediump sampler2DArray;\n"
     "uniform sampler2D u_mask;\n"
     "uniform vec4 u_fillColor;\n"
     "uniform vec4 u_frameColor;\n"
-    "uniform float u_patternType;\n"
-    "uniform float u_hatchAngle;\n"
-    "uniform float u_hatchSpacing;\n"
-    "uniform float u_hatchWidth;\n"
     "uniform float u_showFill;\n"
+    "uniform float u_usePattern;\n"
+    "uniform sampler2DArray u_patterns;\n"
+    "uniform int u_patternLayer;\n"
+    "uniform ivec2 u_patternSize;\n"
+    "uniform int u_patternShift;\n"
+    "uniform ivec2 u_patternPhase;\n"
     "uniform int u_maskScale;\n"
     "out vec4 fragColor;\n"
-    "float lineMask(float coord, float spacing, float halfWidth, float deriv) {\n"
-    "    float t = mod(coord, spacing);\n"
-    "    float d = min(t, spacing - t);\n"
-    "    float aa = deriv * 0.5 + 0.001;\n"
-    "    return 1.0 - smoothstep(halfWidth - aa, halfWidth + aa, d);\n"
-    "}\n"
     "void main() {\n"
     // uv of this canvas pixel's center in the (canvas * scale)-sized mask;
     // pixelUv is one canvas pixel expressed in uv units.
@@ -223,31 +213,14 @@ inline const char* const kCompositeFragmentShaderSrc =
     "    float border = min(1.0, (1.0 - inner) * 1.4);\n"
     "    float fillAlpha = 0.0;\n"
     "    if (u_showFill > 0.5) {\n"
-    "        float c = cos(u_hatchAngle);\n"
-    "        float s2 = sin(u_hatchAngle);\n"
-    "        vec2 p = gl_FragCoord.xy;\n"
-    "        float u = p.x * c + p.y * s2;\n"
-    "        float v = -p.x * s2 + p.y * c;\n"
-    // d(u)/d(pixel) is exactly (|c|, |s2|); fwidth would sum those, so pass
-    // |c|+|s2| (same for v by symmetry) and 1.0 for the axis-aligned grid.
-    "        float duv = abs(c) + abs(s2);\n"
-    "        int patternType = int(u_patternType + 0.5);\n"
-    "        float mask;\n"
-    "        if (patternType == 0) {\n"
-    "            mask = lineMask(u, u_hatchSpacing, u_hatchWidth, duv);\n"
-    "        } else if (patternType == 1) {\n"
-    "            mask = max(lineMask(u, u_hatchSpacing, u_hatchWidth, duv), lineMask(v, u_hatchSpacing, u_hatchWidth, duv));\n"
-    "        } else if (patternType == 2) {\n"
-    "            float du = mod(u, u_hatchSpacing) - u_hatchSpacing * 0.5;\n"
-    "            float dv = mod(v, u_hatchSpacing) - u_hatchSpacing * 0.5;\n"
-    "            float dist = length(vec2(du, dv));\n"
-    "            float aa = 1.0 + 0.001;\n"  // fwidth(dist) <= sqrt(2); 1.0 is close enough
-    "            float dotRadius = u_hatchWidth * 1.7;\n"
-    "            mask = 1.0 - smoothstep(dotRadius - aa, dotRadius + aa, dist);\n"
-    "        } else {\n"
-    "            mask = max(lineMask(p.x, u_hatchSpacing, u_hatchWidth, 1.0), lineMask(p.y, u_hatchSpacing, u_hatchWidth, 1.0));\n"
+    "        fillAlpha = u_fillColor.a;\n"
+    "        if (u_usePattern > 0.5) {\n"
+    "            ivec2 p = ivec2(gl_FragCoord.xy) + u_patternPhase;\n"
+    "            int column = p.x % u_patternSize.x;\n"
+    "            int row = u_patternSize.y - 1 - (p.y + u_patternShift) % u_patternSize.y;\n"
+    "            float bit = texelFetch(u_patterns, ivec3(column, row, u_patternLayer), 0).r;\n"
+    "            fillAlpha = min(u_fillColor.a * 1.4, 0.7) * bit;\n"
     "        }\n"
-    "        fillAlpha = min(u_fillColor.a * 1.4, 0.7) * mask;\n"
     "    }\n"
     // Frame-over-fill compositing by border weight, then the whole result
     // fades by the pixel's own coverage at the outer silhouette.

@@ -568,7 +568,12 @@ export function createViewer(mountTarget) {
         }),
         resetView: () => modulePromise.then((Module) => Module.resetView()),
         showShortcuts: () => openShortcuts(),
+        // The Fill row (see fillRow) is saved as these two: fill on or
+        // off, and with it on, flat instead of patterned. Match g_show_infill
+        // and g_solid_fill in renderer.cpp.
         showInfill: false,
+        solidFill: false,
+        fillMode: "none",
         showText: false,
         // Off by default, like the text: a photonics layout declares ports on
         // nearly every cell, and drawn at every placement they are arrows over
@@ -593,6 +598,7 @@ export function createViewer(mountTarget) {
     // inlined into each row's onChange, so the set of toggles reads as a set.
     const DISPLAY_SETTERS = {
         showInfill: (Module, on) => Module.setShowInfill(on),
+        solidFill: (Module, on) => Module.setSolidFill(on),
         showText: (Module, on) => Module.setShowText(on),
         showPorts: (Module, on) => Module.setShowPorts(on),
         mergeOverlaps: (Module, on) => Module.setMergeMode(on),
@@ -631,8 +637,60 @@ export function createViewer(mountTarget) {
         }
     }
 
-    const infillController = displayFolder.add(actions, "showInfill").name("Infill")
-        .onChange((show) => setDisplay("showInfill", show));
+    // None draws only the polygons' outlines. Hatch fills each layer with its
+    // own pattern (or the one its .lyp names), so stacked layers stay readable
+    // through each other; Solid fills them flat and translucent. Saved as the
+    // showInfill and solidFill booleans rather than as the mode, so a host
+    // that stores only booleans keeps working.
+    //
+    // A row of buttons rather than a dropdown, so all three choices show and
+    // one click picks: built by hand like the Mode row (see modeRow), since
+    // lil-gui has no segmented-control type.
+    const FILL_MODES = [
+        { id: "none", label: "None", title: "Outlines only" },
+        { id: "pattern", label: "Hatch", title: "Fill each layer with its own pattern" },
+        { id: "solid", label: "Solid", title: "Fill each layer with a flat, translucent color" }
+    ];
+    const fillButtons = new Map();
+    const fillRow = document.createElement("div");
+    fillRow.className = "lil-controller mode-row fill-row";
+    const fillName = document.createElement("div");
+    fillName.className = "lil-name";
+    fillName.textContent = "Fill";
+    const fillWidget = document.createElement("div");
+    fillWidget.className = "lil-widget mode-widget";
+    fillWidget.setAttribute("role", "radiogroup");
+    fillWidget.setAttribute("aria-label", "Fill");
+    for (const mode of FILL_MODES) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = mode.label;
+        btn.title = mode.title;
+        btn.dataset.fill = mode.id;
+        btn.setAttribute("role", "radio");
+        btn.addEventListener("click", () => setFillMode(mode.id));
+        fillWidget.appendChild(btn);
+        fillButtons.set(mode.id, btn);
+    }
+    fillRow.append(fillName, fillWidget);
+    displayFolder.$children.prepend(fillRow);
+
+    function showFillMode(id) {
+        for (const [modeId, btn] of fillButtons) {
+            btn.classList.toggle("mode-active", modeId === id);
+            btn.setAttribute("aria-checked", String(modeId === id));
+        }
+    }
+
+    function setFillMode(id) {
+        if (id === actions.fillMode) return;
+        actions.fillMode = id;
+        showFillMode(id);
+        actions.solidFill = id === "solid";
+        modulePromise.then((Module) => Module.setSolidFill(actions.solidFill));
+        return setDisplay("showInfill", id !== "none");
+    }
+    showFillMode(actions.fillMode);
     // Draw the layout's own labels (GDSII/OASIS TEXT elements) at a fixed
     // on-screen size, in each label's layer color -- off by default because a
     // full chip's worth of text buries the geometry it sits on.
@@ -663,7 +721,6 @@ export function createViewer(mountTarget) {
     gridController.domElement.title = "Show the background grid, spaced at a round step that follows the zoom";
 
     const displayControllers = {
-        showInfill: infillController,
         showText: textController,
         showPorts: portsController,
         mergeOverlaps: mergeController,
@@ -675,6 +732,15 @@ export function createViewer(mountTarget) {
     // newer version cannot break the panel.
     function applyStoredDisplay(prefs) {
         if (!prefs || typeof prefs !== "object" || displayTouched) return;
+        if (typeof prefs.showInfill === "boolean") {
+            const mode = !prefs.showInfill ? "none" : prefs.solidFill === true ? "solid" : "pattern";
+            saveDisplayChanges = false;
+            try {
+                setFillMode(mode);
+            } finally {
+                saveDisplayChanges = true;
+            }
+        }
         for (const [key, controller] of Object.entries(displayControllers)) {
             if (typeof prefs[key] === "boolean" && prefs[key] !== actions[key]) {
                 setDisplayQuietly(controller, prefs[key]);
@@ -4348,7 +4414,7 @@ export function createViewer(mountTarget) {
     // (loadViews/saveViews on the ViewerHost; the default browser host puts them in
     // localStorage), so they're still there when the file is reopened days later.
     //
-    // Deliberately not part of one: the render toggles (Infill / Text / Merge /
+    // Deliberately not part of one: the render toggles (Fill / Text / Merge /
     // Grid). Those are a preference set once for how you like layouts drawn, not a
     // place in a design -- which is exactly the split the Display folder is built
     // around -- and a saved view that quietly flipped them back would undo a

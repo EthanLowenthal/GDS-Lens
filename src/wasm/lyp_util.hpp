@@ -10,6 +10,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 namespace lyp_util {
 
@@ -33,6 +34,10 @@ std::string strip_xml_comments(const std::string& text);
 // Reads the text content of the first <tag>...</tag> in `block` into `out`,
 // XML-unescaped. False if the tag is missing or unterminated.
 bool extract_tag_value(const std::string& block, const char* tag, std::string& out);
+
+// The text content of every <tag>...</tag> in `block`, in order, each
+// XML-unescaped. Empty when there are none.
+std::vector<std::string> extract_all_tag_values(const std::string& block, const char* tag);
 
 // Drops leading and trailing whitespace.
 std::string trim(const std::string& s);
