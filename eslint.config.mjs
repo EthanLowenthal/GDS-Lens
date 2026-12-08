@@ -91,6 +91,7 @@ export default [
             "test/compare-slots.test.js", "test/parse-split.test.js", "test/frame-cache.test.js", "test/ruler-snap.test.js", "test/edge-measure.test.js",
             "test/top-cell.test.js", "test/shortcuts.test.js", "test/inspect.test.js", "test/properties.test.js",
             "test/esm-bundle.test.js", "test/react.test.js", "test/fill-patterns.test.js",
+            "test/instance-pick.test.js",
             "scripts/check-site.mjs", "scripts/make-og-image.mjs",
             "scripts/bench-render.mjs"],
         languageOptions: {

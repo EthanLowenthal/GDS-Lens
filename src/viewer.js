@@ -839,6 +839,7 @@ export function createViewer(mountTarget) {
         if (id === "measure" && touchOnly) return;
         if (currentMode === id) return;
         currentMode = id;
+        if (id !== "pan") clearHoverBox();
         for (const [modeId, btn] of modeButtons) {
             btn.classList.toggle("mode-active", modeId === id);
         }
@@ -853,6 +854,62 @@ export function createViewer(mountTarget) {
         });
     }
     modeButtons.get(currentMode).classList.add("mode-active");
+
+    // ---- Select level ----
+    // What a plain click selects: the shape under the pointer, or the
+    // placement it sits in. Cell is the placement in the drawn top cell; Auto
+    // is the outermost placement the layout names (an instance name stored on
+    // the reference, see instanceName), else the same as Cell. Alt+click goes
+    // one level up from either, and the card's path picks any level.
+    const PICK_LEVELS = [
+        { id: "shape", label: "Shape", title: "A click selects the shape under the pointer" },
+        { id: "cell", label: "Cell",
+          title: "A click selects the placement in the top cell that holds the shape under the pointer" },
+        { id: "auto", label: "Auto",
+          title: "A click selects the outermost named instance that holds the shape under the pointer, " +
+                 "or the placement in the top cell when nothing there is named" }
+    ];
+    let pickLevel = "shape";
+    const pickButtons = new Map();
+    const pickRow = document.createElement("div");
+    pickRow.className = "lil-controller mode-row pick-row";
+    const pickName = document.createElement("div");
+    pickName.className = "lil-name";
+    pickName.textContent = "Select";
+    const pickWidget = document.createElement("div");
+    pickWidget.className = "lil-widget mode-widget";
+    pickWidget.setAttribute("role", "radiogroup");
+    pickWidget.setAttribute("aria-label", "Select");
+    for (const level of PICK_LEVELS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = level.label;
+        btn.title = level.title;
+        btn.dataset.pick = level.id;
+        btn.setAttribute("role", "radio");
+        btn.addEventListener("click", () => setPickLevel(level.id));
+        pickWidget.appendChild(btn);
+        pickButtons.set(level.id, btn);
+    }
+    pickRow.append(pickName, pickWidget);
+    modeRow.after(pickRow);
+
+    function setPickLevel(id) {
+        if (!pickButtons.has(id)) return;
+        for (const [levelId, btn] of pickButtons) {
+            btn.classList.toggle("mode-active", levelId === id);
+            btn.setAttribute("aria-checked", String(levelId === id));
+        }
+        if (pickLevel === id) return;
+        pickLevel = id;
+        clearHoverBox();
+        // What is selected now is re-picked at the new level, from the same
+        // point, so switching shows what a click there would have chosen.
+        if (selection && lastPick) {
+            pickAt(lastPick.x, lastPick.y, 0).catch((err) => fail("[GDS] re-picking at the new level failed:", err));
+        }
+    }
+    setPickLevel(pickLevel);
 
     // ---- Rulers ----
     // Measurements persist once placed and stack up, so there has to be a way to
@@ -3052,7 +3109,7 @@ export function createViewer(mountTarget) {
         });
         // A rejection here is reported by the pick that asked; this keeps the
         // one nobody awaits (a slot reloaded mid-build) from being unhandled.
-        inspector.ready.catch(() => {});
+        inspector.ready.then(() => { inspector.settled = true; }, () => {});
         return inspector.ready;
     }
 
@@ -3136,7 +3193,8 @@ export function createViewer(mountTarget) {
         const lists = (hit.slot.inspector && hit.slot.inspector.propertyLists) || [];
         const listOf = (id) => (id > 0 && lists[id - 1]) || null;
         const path = Array.from(hit.path, (step) => {
-            const out = { cell: step.cell, placement: placementLabel(step) };
+            const [minX, minY, maxX, maxY] = step.box;
+            const out = { cell: step.cell, placement: placementLabel(step), box: { minX, minY, maxX, maxY } };
             const cellProperties = listOf(step.cellProperties);
             const referenceProperties = listOf(step.referenceProperties);
             if (cellProperties) out.cellProperties = cellProperties;
@@ -3209,6 +3267,111 @@ export function createViewer(mountTarget) {
         };
     }
 
+    // The name a layout gives the placement at path step `i` of a hit: the
+    // string in property 0 of the reference, which is where the common
+    // Python layout tools store an instance's name in both GDSII and OASIS.
+    // null when it has none.
+    function instanceName(hit, i) {
+        const id = hit.path[i] && hit.path[i].referenceProperties;
+        const lists = (hit.slot.inspector && hit.slot.inspector.propertyLists) || [];
+        const list = (id > 0 && lists[id - 1]) || null;
+        const named = list && list.find((p) => p.attr === 0 && !p.binary && typeof p.value === "string" && p.value);
+        return named ? named.value : null;
+    }
+
+    // Which path step a click at `mode` selects for a hit: a step index (1
+    // is the placement in the top cell), or null for the shape itself. A
+    // shape in the top cell's own geometry has no placement, so it is
+    // selected as itself at every level.
+    function levelFor(hit, mode) {
+        if (mode === "shape" || hit.path.length < 2) return null;
+        if (mode === "auto") {
+            for (let i = 1; i < hit.path.length; i++) {
+                if (instanceName(hit, i)) return i;
+            }
+        }
+        return 1;
+    }
+
+    // One placement, however many of its shapes are under the point.
+    function placementKey(hit, level) {
+        const steps = hit.path.slice(1, level + 1).map((s) => `${s.cell}#${s.sibling}@${s.copy}`);
+        return `${hit.slot.id}|${steps.join("/")}`;
+    }
+
+    // The things a click at `mode` can select, nearest first: each hit's
+    // shape or placement, a placement listed once however many hits share
+    // it, so clicking again steps to the next placement rather than through
+    // the same one's shapes.
+    function targetsFor(hits, mode) {
+        const out = [];
+        const seen = new Set();
+        for (const hit of hits) {
+            const level = levelFor(hit, mode);
+            if (level !== null) {
+                const key = placementKey(hit, level);
+                if (seen.has(key)) continue;
+                seen.add(key);
+            }
+            out.push({ hit, level });
+        }
+        return out;
+    }
+
+    // The hit each selection was made from, so the card's path and
+    // Alt+click can move to another level of the same placement.
+    const selectionHits = new WeakMap();
+
+    // A pick target as the ShapeInfo the card and the events share.
+    function describeTarget(Module, target, index, count) {
+        const info = target.level === null
+            ? describeHit(Module, target.hit, index, count)
+            : describeInstance(Module, target.hit, target.level, index, count);
+        selectionHits.set(info, target.hit);
+        return info;
+    }
+
+    // The placement at path step `level` of a hit, as a ShapeInfo of kind
+    // "instance": its box stands in for the polygon, and the layer fields
+    // still name the shape the click landed on.
+    function describeInstance(Module, hit, level, index, count) {
+        const shape = describeHit(Module, hit, index, count);
+        const path = shape.path.slice(0, level + 1);
+        const step = path[level];
+        const [minX, minY, maxX, maxY] = hit.path[level].box;
+        const width = maxX - minX, height = maxY - minY;
+        const info = {
+            ...shape,
+            kind: "instance",
+            cell: step.cell,
+            path,
+            pathText: path.map((s) => s.placement ? `${s.cell} ${s.placement}` : s.cell).join(" > "),
+            bbox: { minX, minY, maxX, maxY },
+            width,
+            height,
+            area: width * height,
+            perimeter: 2 * (width + height),
+            vertexCount: 4,
+            points: [minX, minY, maxX, minY, maxX, maxY, minX, maxY],
+            level
+        };
+        delete info.properties;
+        const name = instanceName(hit, level);
+        if (name) info.instanceName = name;
+        if (step.referenceProperties) info.properties = step.referenceProperties;
+        return info;
+    }
+
+    // Moves the selection to another level of the hit it was made from:
+    // `level` a path step, or null for the shape itself.
+    function selectLevel(info, level) {
+        const hit = selectionHits.get(info);
+        if (!hit || !resolvedModule) return;
+        pickGeneration++;
+        if (level !== null && (level < 1 || level >= hit.path.length)) return;
+        applySelection(describeTarget(resolvedModule, { hit, level }, 0, 1));
+    }
+
     // A pointer event's position in world coordinates, with the camera it was
     // read under.
     function canvasToWorld(event) {
@@ -3274,6 +3437,43 @@ export function createViewer(mountTarget) {
         });
     }
 
+    // While Select is Cell or Auto, the placement a click would select is
+    // outlined as the pointer moves, with one query in flight at a time, as
+    // hoverEdge does. Only once the layout's click index is ready: hovering
+    // never starts reading the layout, which on a large one is the slow part
+    // the first click waits for.
+    let placementHoverAt = null;
+    let placementHoverBusy = false;
+    function hoverPlacement(x, y) {
+        placementHoverAt = { x, y };
+        if (placementHoverBusy) return;
+        const loaded = slots.filter((slot) => slot.loaded && slot.source);
+        if (loaded.length === 0 || !loaded.every((slot) => slot.inspector && slot.inspector.settled)) return;
+        placementHoverBusy = true;
+        const ask = placementHoverAt;
+        modulePromise.then(async (Module) => {
+            try {
+                const hits = await shapesAt(Module, ask.x, ask.y);
+                if (placementHoverAt === null || pickLevel === "shape" || currentMode !== "pan") return;
+                const target = targetsFor(hits, pickLevel)[0];
+                if (target && target.level !== null) Module.setHoverBox(Array.from(target.hit.path[target.level].box));
+                else Module.setHoverBox([]);
+            } catch {
+                // A failed hover says nothing; a click reports the failure.
+            } finally {
+                placementHoverBusy = false;
+                if (placementHoverAt && placementHoverAt !== ask && pickLevel !== "shape" && currentMode === "pan") {
+                    hoverPlacement(placementHoverAt.x, placementHoverAt.y);
+                }
+            }
+        });
+    }
+
+    function clearHoverBox() {
+        placementHoverAt = null;
+        if (resolvedModule) resolvedModule.setHoverBox([]);
+    }
+
     // A click in Angle mode: picks the edge under it as the first or second
     // of a pair. A click away from every edge does nothing.
     async function pickEdgeAt(x, y) {
@@ -3294,7 +3494,7 @@ export function createViewer(mountTarget) {
     // and shows the card. Resolves to its ShapeInfo, or null when there is
     // nothing there -- which clears the selection, the way clicking empty
     // space does.
-    async function pickAt(x, y, index = 0) {
+    async function pickAt(x, y, index = 0, { up = false } = {}) {
         const generation = ++pickGeneration;
         const Module = await modulePromise;
         // The first click on a large layout waits for its index to be built;
@@ -3314,8 +3514,16 @@ export function createViewer(mountTarget) {
             applySelection(null);
             return null;
         }
-        const at = ((index % hits.length) + hits.length) % hits.length;
-        const info = describeHit(Module, hits[at], at, hits.length);
+        let targets = targetsFor(hits, pickLevel);
+        if (up) {
+            // One level above what a plain click there selects: the shape's
+            // own placement, or the placement around the plain pick's.
+            const plain = targets[0];
+            const level = plain.level === null ? plain.hit.path.length - 1 : plain.level - 1;
+            targets = level >= 1 ? [{ hit: plain.hit, level }] : [plain];
+        }
+        const at = ((index % targets.length) + targets.length) % targets.length;
+        const info = describeTarget(Module, targets[at], at, targets.length);
         applySelection(info);
         return info;
     }
@@ -3348,6 +3556,21 @@ export function createViewer(mountTarget) {
     function inspectLines(info) {
         const d = unitDecimals(info.unit);
         const um = (v) => fmtUm(v, d);
+        if (info.kind === "instance") {
+            const step = info.path[info.path.length - 1];
+            const title = info.instanceName || (step.placement ? `${info.cell} ${step.placement}` : info.cell);
+            const lines = [["Instance", title], ["Cell", info.cell], ["Path", info.pathText]];
+            if (comparing()) {
+                const slot = slotOf(info.slot);
+                lines.push(["Layout", `${slot.id.toUpperCase()}${slot.name ? ` (${slot.name})` : ""}`]);
+            }
+            lines.push(
+                ["Bounding box", `(${um(info.bbox.minX)}, ${um(info.bbox.minY)})–(${um(info.bbox.maxX)}, ` +
+                                 `${um(info.bbox.maxY)}) µm`],
+                ["Size", `${um(info.width)} × ${um(info.height)} µm`]
+            );
+            return lines;
+        }
         const name = info.layerName ? ` ${info.layerName}` : "";
         const lines = [["Layer", `${info.layer}/${info.datatype}${name}`]];
         if (info.kind === "label") lines.push(["Text", info.text]);
@@ -3377,23 +3600,43 @@ export function createViewer(mountTarget) {
     // geometry holds the shape -- drawn as a tag. With `short`, only that
     // last step, after "… >" when there are steps above it. Details shows
     // the whole path; the card shows the short one until it is clicked.
-    function pathWithOwner(info, short = false) {
+    //
+    // With `pick`, each placement on the path (every step below the top
+    // cell) is a button that selects that placement: pick(i) is called with
+    // its step index. The selected instance's own step is not one.
+    function pathWithOwner(info, short = false, pick = null) {
         const out = document.createDocumentFragment();
         const last = info.path.length - 1;
+        const isInstance = info.kind === "instance";
         if (short && last > 0) out.append("… > ");
         info.path.forEach((step, i) => {
             if (short && i < last) return;
             if (i > 0 && !(short && i === last)) out.append(" > ");
+            const text = step.placement ? `${step.cell} ${step.placement}` : step.cell;
+            if (pick && i > 0 && !(isInstance && i === last)) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = i === last ? "path-step owner-cell" : "path-step";
+                button.textContent = text;
+                button.title = `Select this placement of ${step.cell}`;
+                button.addEventListener("click", (event) => {
+                    event.stopPropagation();
+                    pick(i);
+                });
+                out.append(button);
+                return;
+            }
             if (i === last) {
                 const owner = document.createElement("span");
                 owner.className = "owner-cell";
                 owner.textContent = step.cell;
-                owner.title = `The cell that holds this ${info.kind === "label" ? "label" : "shape"}`;
+                owner.title = isInstance ? "The selected instance's cell"
+                    : `The cell that holds this ${info.kind === "label" ? "label" : "shape"}`;
                 out.append(owner);
+                if (step.placement) out.append(` ${step.placement}`);
             } else {
-                out.append(step.cell);
+                out.append(text);
             }
-            if (step.placement) out.append(` ${step.placement}`);
         });
         return out;
     }
@@ -3404,26 +3647,46 @@ export function createViewer(mountTarget) {
 
     // The card's Cell row: the cell alone, or, once clicked, the whole path
     // down to it. A shape in the top cell has no path to show.
+    //
+    // Opened, each placement on the path is a button that selects it (see
+    // pathWithOwner), and a separate button closes the path again: buttons
+    // cannot nest, so the open path is not itself the toggle.
     function cardCellValue(td, info) {
         if (info.path.length < 2) {
             td.append(pathWithOwner(info));
             return;
         }
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "path-toggle";
+        const pick = (i) => selectLevel(info, i);
         const fill = () => {
-            button.replaceChildren(pathWithOwner(info, !cardFullPath));
-            button.title = cardFullPath ? "Show only the cell" : "Show the full path";
-            button.setAttribute("aria-expanded", String(cardFullPath));
+            td.replaceChildren();
+            if (cardFullPath) {
+                const less = document.createElement("button");
+                less.type = "button";
+                // Drawn by CSS (::before), so the row's text stays the path
+                // alone for anything that reads or copies it.
+                less.className = "path-toggle path-less";
+                less.title = "Show only the cell";
+                less.setAttribute("aria-label", "Show only the cell");
+                less.setAttribute("aria-expanded", "true");
+                less.addEventListener("click", toggle);
+                td.append(pathWithOwner(info, false, pick), less);
+                return;
+            }
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "path-toggle";
+            button.append(pathWithOwner(info, true));
+            button.title = "Show the full path; each placement on it can be selected";
+            button.setAttribute("aria-expanded", "false");
+            button.addEventListener("click", toggle);
+            td.append(button);
         };
-        button.addEventListener("click", () => {
+        function toggle() {
             cardFullPath = !cardFullPath;
             fill();
             placeInspectCard(info);
-        });
+        }
         fill();
-        td.append(button);
     }
 
     function renderInspectCard() {
@@ -3432,9 +3695,11 @@ export function createViewer(mountTarget) {
         inspectCardEl.classList.toggle("hidden", !info);
         if (!info) return;
         const lines = inspectLines(info);
+        const isInstance = info.kind === "instance";
         els.inspectTitle.textContent = lines[0][1];
-        els.inspectSwatch.style.background = info.fillColor || "transparent";
-        els.inspectSwatch.style.borderColor = info.color || "currentColor";
+        // An instance holds many layers: no single layer's swatch.
+        els.inspectSwatch.style.background = isInstance ? "transparent" : info.fillColor || "transparent";
+        els.inspectSwatch.style.borderColor = isInstance ? "currentColor" : info.color || "currentColor";
         const body = els.inspectTable.tBodies[0];
         body.replaceChildren();
         for (const [label, value] of lines.slice(1)) {
@@ -3466,11 +3731,14 @@ export function createViewer(mountTarget) {
         els.inspectTop.disabled = owner.root === info.cell ||
             (owner.root === null && owner.topCells.length === 1 && owner.topCells[0] === info.cell);
         const isLabel = info.kind === "label";
-        els.inspectTop.title = `Draw the cell that holds this ${isLabel ? "label" : "shape"} as the top cell`;
-        els.inspectFrame.title = isLabel ? "Center the view on this label" : "Zoom the view to this shape";
+        const noun = isInstance ? "instance" : isLabel ? "label" : "shape";
+        els.inspectTop.title = isInstance ? "Draw this instance's cell as the top cell"
+            : `Draw the cell that holds this ${noun} as the top cell`;
+        els.inspectFrame.title = isLabel ? "Center the view on this label" : `Zoom the view to this ${noun}`;
         renderCardProperties(info);
+        const Noun = noun[0].toUpperCase() + noun.slice(1);
         els.inspectStatus.textContent = info.count > 1
-            ? `${isLabel ? "Label" : "Shape"} ${info.index + 1} of ${info.count} here. Click again for the next one.`
+            ? `${Noun} ${info.index + 1} of ${info.count} here. Click again for the next one.`
             : "";
         placeInspectCard(info);
     }
@@ -3567,7 +3835,7 @@ export function createViewer(mountTarget) {
             lines.push([`Property ${key}`, value]);
         }
         const text = lines.map(([label, value]) => `${label}: ${value}`).join("\n");
-        const what = selection.kind === "label" ? "label" : "shape";
+        const what = selection.kind === "label" ? "label" : selection.kind === "instance" ? "instance" : "shape";
         copyText(text).then(
             () => showCopyToast(`Copied the ${what}'s details`),
             (err) => {
@@ -3644,6 +3912,23 @@ export function createViewer(mountTarget) {
             // pixel or two on the way still counts as the same spot.
             const again = selection && lastPick && lastPick.zoom === camera.zoom &&
                 Math.hypot(x - lastPick.x, y - lastPick.y) * camera.zoom <= CLICK_SLOP_PX;
+            // Alt+click goes one level up: from the selection, when it is on
+            // the same spot, else from what a plain click there would select.
+            // (Ctrl+click is the macOS context menu, so it is not used.)
+            if (event.altKey) {
+                if (again) {
+                    const hit = selectionHits.get(selection);
+                    const current = selection.kind === "instance" ? selection.level : hit.path.length;
+                    if (current - 1 >= 1) selectLevel(selection, current - 1);
+                    else showCopyToast("Already the placement in the top cell");
+                    return;
+                }
+                pickAt(x, y, 0, { up: true }).catch((err) => {
+                    fail("[GDS] inspecting the clicked point failed:", err);
+                    showCopyToast(`Couldn't inspect this layout: ${err.message || err}`);
+                });
+                return;
+            }
             const pick = again ? pickAt(lastPick.x, lastPick.y, selection.index + 1) : pickAt(x, y, 0);
             pick.catch((err) => {
                 fail("[GDS] inspecting the clicked point failed:", err);
@@ -3658,7 +3943,18 @@ export function createViewer(mountTarget) {
             const { x, y } = canvasToWorld(event);
             hoverEdge(x, y);
         }, { signal: disposeSignal });
+        glCanvas.addEventListener("pointermove", (event) => {
+            if (currentMode !== "pan" || pickLevel === "shape" || !resolvedModule) return;
+            // A drag is a pan; the outline would only trail behind it.
+            if (event.buttons !== 0) {
+                clearHoverBox();
+                return;
+            }
+            const { x, y } = canvasToWorld(event);
+            hoverPlacement(x, y);
+        }, { signal: disposeSignal });
         glCanvas.addEventListener("pointerleave", () => {
+            if (pickLevel !== "shape") clearHoverBox();
             if (currentMode !== "edges" || !resolvedModule) return;
             edgeHoverAt = null;
             resolvedModule.setEdgeHover(false, 0, 0, 0, 0);
@@ -3802,7 +4098,8 @@ export function createViewer(mountTarget) {
         { keys: "Enter", label: "In Find: go to the highlighted result" },
         { keys: "Alt", label: "While measuring: place a point without snapping" },
         { keys: "Shift", label: "While measuring: keep the ruler horizontal or vertical" },
-        { keys: "Click", label: "Select the shape under the pointer; click again for the one below it" },
+        { keys: "Click", label: "Select the shape (or, with Select on Cell or Auto, the placement) under the pointer; click again for the one below it" },
+        { keys: "Alt+Click", label: "Select one level up: the placement that holds what is selected" },
         { keys: "Drag", label: "Pan the view" },
         { keys: "Scroll", label: "Zoom the view" }
     ];
@@ -4162,7 +4459,7 @@ export function createViewer(mountTarget) {
         const isLabel = info.kind === "label";
         const sections = [
             // The path marks the owning cell, as on the card.
-            { heading: isLabel ? "Label" : "Shape",
+            { heading: isLabel ? "Label" : info.kind === "instance" ? "Instance" : "Shape",
               rows: inspectLines(info).slice(1)
                   .filter(([label]) => label !== "Cell")
                   .map((row) => (row[0] === "Path" ? [row[0], row[1], () => pathWithOwner(info)] : row)) },
@@ -4196,6 +4493,7 @@ export function createViewer(mountTarget) {
     // The card's title line, for the dialog's.
     function detailsTitleFor(info) {
         const title = inspectLines(info)[0][1];
+        if (info.kind === "instance") return `Instance ${title}`;
         return info.kind === "label" ? `Label "${oneLine(info.text)}" on ${title}` : `Shape on ${title}`;
     }
 

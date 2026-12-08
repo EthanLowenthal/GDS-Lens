@@ -228,6 +228,13 @@
                              text-align: left; cursor: pointer; }
         button.path-toggle:hover .owner-cell, button.path-toggle:focus-visible .owner-cell {
             background: var(--panel-widget-hover); }
+        /* Each placement on the opened path selects that placement. */
+        button.path-step { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit;
+                           text-decoration: underline dotted; text-underline-offset: 2px; cursor: pointer; }
+        button.path-step.owner-cell { text-decoration: none; padding: 0 4px; border: 1px solid var(--border-strong); }
+        button.path-step:hover, button.path-step:focus-visible { background: var(--panel-widget-hover); }
+        button.path-less { padding: 0 4px; margin-left: 4px; color: var(--fg-faint); }
+        button.path-less::before { content: "‹"; }
         #inspectStatus { padding: 0 8px 4px; color: var(--fg-faint); }
         #inspectStatus:empty { display: none; }
         #inspectActions { display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); }
