@@ -72,7 +72,9 @@ jobs:
       # `latest`. This job starts seconds after the publish, and the registry
       # can still answer `latest` with the previous version then: 1.5.0's
       # deploy shipped 1.4.0 that way. The same lag can make the new version
-      # itself 404 for a while, hence the retries.
+      # itself 404 for a while, hence the retries. That lag has reached five
+      # minutes (1.7.2 and 1.8.0 both missed a 4.5 minute window), so retry
+      # for 15.
       - name: Fetch the published payload
         env:
           VERSION: ${{ inputs.version || (github.event_name == 'workflow_run' && startsWith(github.event.workflow_run.head_branch, 'v') && github.event.workflow_run.head_branch) || 'latest' }}
@@ -80,11 +82,11 @@ jobs:
           set -euo pipefail
           VERSION="${VERSION#v}"
           mkdir -p /tmp/pkg && cd /tmp/pkg
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+          for attempt in $(seq 1 30); do
             if tarball="$(npm pack "gds-lens@${VERSION}" --silent --prefer-online)"; then
               break
             fi
-            [ "$attempt" = 10 ] && exit 1
+            [ "$attempt" = 30 ] && exit 1
             echo "gds-lens@${VERSION} not on the registry yet, retrying in 30s"
             sleep 30
           done
