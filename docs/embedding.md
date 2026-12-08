@@ -42,7 +42,7 @@ can implement any of the following methods:
 | `unloadMarkers()` | `void` | The loaded marker database is dismissed. |
 | `loadViews(viewer)` | `Promise<View[]>` | Once at mount, for saved camera positions. |
 | `saveViews(views, viewer)` | `void` | The saved-view set changed. Persist it. |
-| `loadDisplay(viewer)` | `Promise<DisplayPrefs \| null>` | Once at mount, for the Display toggles (Infill, Text, Ports, Merge Overlaps, Grid) to start with. |
+| `loadDisplay(viewer)` | `Promise<DisplayPrefs \| null>` | Once at mount, for the Display toggles (Fill, Text, Ports, Merge Overlaps, Grid). Fill is stored as two booleans: `showInfill` (Hatch or Solid) and `solidFill` (Solid) to start with. |
 | `saveDisplay(prefs, viewer)` | `void` | The user flipped a Display toggle. Persist all of them. |
 | `promptViewName(existing)` | `Promise<string \| null>` | A view is being saved. `existing` is the names already used. |
 | `requestReload()` | `void` | The user asks to re-read the layout. |

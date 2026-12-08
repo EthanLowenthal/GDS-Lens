@@ -112,13 +112,14 @@ test("stored Display toggles are applied, and only the user's changes saved", op
         await page.evaluate(() => {
             const root = document.querySelector("gds-lens").shadowRoot;
             const row = [...root.querySelectorAll(".lil-controller")]
-                .find((r) => r.querySelector(".lil-name")?.textContent === "Infill");
-            row.querySelector("input[type=checkbox]").click();
+                .find((r) => r.querySelector(".lil-name")?.textContent === "Fill");
+            [...row.querySelectorAll("button")].find((b) => b.textContent === "Solid").click();
         });
         const saved = await page.evaluate(() =>
             window.__calls.filter((c) => c.name === "saveDisplay").map((c) => c.args));
         assert.deepEqual(saved, [{
-            showInfill: true, showText: false, showPorts: true, mergeOverlaps: false, showGrid: false
+            showInfill: true, solidFill: true, showText: false, showPorts: true, mergeOverlaps: false,
+            showGrid: false
         }]);
     }, `?display=${encodeURIComponent(JSON.stringify(stored))}`);
 });

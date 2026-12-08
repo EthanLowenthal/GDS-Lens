@@ -299,7 +299,7 @@ set(QHULL_SOURCES
     "${QHULL_DIR}/src/libqhull_r/userprintf_r.c"
     "${QHULL_DIR}/src/libqhull_r/userprintf_rbox_r.c")
 
-add_executable(gdstk_wasm renderer.cpp layout_reader.cpp lyp_util.cpp stroke_font.cpp kfactory_ports.cpp inspect.cpp property_json.cpp
+add_executable(gdstk_wasm renderer.cpp layout_reader.cpp lyp_util.cpp fill_patterns.cpp stroke_font.cpp kfactory_ports.cpp inspect.cpp property_json.cpp
     ${GDSTK_SOURCES} ${QHULL_SOURCES})
 
 target_include_directories(gdstk_wasm PRIVATE

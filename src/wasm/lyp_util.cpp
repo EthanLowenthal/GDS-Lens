@@ -111,6 +111,21 @@ bool extract_tag_value(const std::string& block, const char* tag, std::string& o
     return true;
 }
 
+std::vector<std::string> extract_all_tag_values(const std::string& block, const char* tag) {
+    std::vector<std::string> values;
+    std::string close_tag = std::string("</") + tag + ">";
+    size_t pos = 0;
+    while (true) {
+        size_t content_start = 0;
+        if (find_open_tag(block, tag, pos, content_start) == std::string::npos) break;
+        size_t close_pos = block.find(close_tag, content_start);
+        if (close_pos == std::string::npos) break;
+        values.push_back(xml_unescape(block.substr(content_start, close_pos - content_start)));
+        pos = close_pos + close_tag.size();
+    }
+    return values;
+}
+
 std::string trim(const std::string& s) {
     size_t start = s.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return "";

@@ -99,7 +99,8 @@ test("a root row's button shows one of several top cells and frames it", { skip 
         assert.deepStrictEqual([...info.cells].sort(), ["TOP_A", "TOP_B"]);
         assert.strictEqual(info.current, null);
         assert.deepStrictEqual((await treeRootNames(page)).sort(), ["TOP_A", "TOP_B"]);
-        // No dropdown in the panel: the hierarchy is the one way to pick.
+        // No top-cell dropdown in the panel: the hierarchy is the one way to
+        // pick.
         const dropdowns = await page.evaluate(() =>
             document.querySelector("gds-lens").shadowRoot.querySelectorAll(".lil-controller.lil-option").length);
         assert.strictEqual(dropdowns, 0);

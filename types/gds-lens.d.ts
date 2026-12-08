@@ -21,7 +21,10 @@ export interface NamedView {
 
 /** The Display folder's toggles, as `loadDisplay`/`saveDisplay` pass them. */
 export interface DisplayPrefs {
+    /** Fill on (Hatch or Solid) or off (None). */
     showInfill: boolean;
+    /** With the fill on: Solid rather than Hatch. */
+    solidFill: boolean;
     showText: boolean;
     showPorts: boolean;
     mergeOverlaps: boolean;
@@ -67,6 +70,12 @@ export interface LayerInfo {
     group: string;
     fillColor: string;
     frameColor: string;
+    /**
+     * The fill pattern, by the name a `.lyp` file's `dither-pattern` uses:
+     * `"I0"` to `"I46"` for the built-in set, `"C0"`, `"C1"`, ... for the
+     * file's own patterns.
+     */
+    pattern: string;
     visible: boolean;
     polygonCount: number;
     labelCount: number;
