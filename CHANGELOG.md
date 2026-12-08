@@ -9,6 +9,8 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-11
+
 ### Added
 
 - Select placements, not just shapes. A new **Select** row under Mode picks
