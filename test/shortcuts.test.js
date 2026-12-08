@@ -90,7 +90,7 @@ test("the dialog lists the host's rows, then the fixed ones", opts, async () => 
         const rows = await dialogRows(page);
         assert.deepEqual(rows.slice(0, 2), [["Ctrl+K H", "Toggle the hierarchy"], ["M", "Measure"]]);
         const keys = rows.slice(2).map(([k]) => k);
-        assert.deepEqual(keys, ["Esc", "Up / Down", "Enter", "Alt", "Shift", "Click", "Drag", "Scroll"]);
+        assert.deepEqual(keys, ["Esc", "Up / Down", "Enter", "Alt", "Shift", "Click", "Alt+Click", "Drag", "Scroll"]);
         // The built-in H row is the host's to give, not the viewer's.
         assert.ok(!keys.includes("H"));
         const dialog = await page.evaluate(() => {

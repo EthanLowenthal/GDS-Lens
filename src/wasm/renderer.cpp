@@ -710,6 +710,13 @@ GLuint g_highlight_vbo = 0;
 std::vector<float> g_selection_points;
 float g_selection_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 int g_selection_slot = -1;
+// The placement the pointer is over at the current pick level (see
+// setHoverBox and draw_hover_box): minX, minY, maxX, maxY in world µm, and
+// whether there is one. Solid and fainter than the dashed selection, so the
+// two can be told apart when both are up.
+float g_hover_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+bool g_hover_box_on = false;
+
 // When the selection is a text label rather than a shape: g_selection_points
 // then holds its anchor alone, and this is the box its text is drawn in, as
 // pixel offsets from the anchor (see stroke_font::text_box_px). The outline
@@ -3281,7 +3288,7 @@ void append_dashed_edge(std::vector<float>& verts, const HighlightPen& pen, floa
 
 // Uploads one frame's worth of highlight quads and draws them in the highlight
 // colour. Shared by every outline the viewer draws on request.
-void draw_highlight_quads(const std::vector<float>& verts) {
+void draw_highlight_quads(const std::vector<float>& verts, float alpha = 0.95f) {
     if (verts.empty()) return;  // everything is off screen
     if (!g_highlight_vbo) glGenBuffers(1, &g_highlight_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, g_highlight_vbo);
@@ -3289,7 +3296,7 @@ void draw_highlight_quads(const std::vector<float>& verts) {
                         verts.data(), GL_DYNAMIC_DRAW);
     glEnableVertexAttribArray(g_loc_position);
     glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
-    glUniform4f(g_loc_color, g_highlight_color[0], g_highlight_color[1], g_highlight_color[2], 0.95f);
+    glUniform4f(g_loc_color, g_highlight_color[0], g_highlight_color[1], g_highlight_color[2], alpha);
     glUniform1f(g_loc_use_pattern, 0.0f);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 2));
 }
@@ -3357,6 +3364,34 @@ void draw_selection() {
         }
     }
     draw_highlight_quads(verts);
+}
+
+// The hover box: a thin solid outline, at half the highlight's opacity, of
+// what a click would select at the current pick level. Grown like a dashed
+// box when it is smaller than kHighlightMinPx on screen.
+void draw_hover_box() {
+    if (!g_hover_box_on) return;
+    const HighlightPen pen = highlight_pen();
+    float min_x = g_hover_box[0], min_y = g_hover_box[1], max_x = g_hover_box[2], max_y = g_hover_box[3];
+    const float grow_x = std::max(0.0f, (pen.min_world - (max_x - min_x)) * 0.5f);
+    const float grow_y = std::max(0.0f, (pen.min_world - (max_y - min_y)) * 0.5f);
+    min_x -= grow_x;
+    max_x += grow_x;
+    min_y -= grow_y;
+    max_y += grow_y;
+    if (!bbox_intersects_view(min_x, max_x, min_y, max_y, pen.view)) return;
+    // Half the selection's thickness: one CSS pixel-ish line.
+    const float t = pen.t * 0.5f;
+    std::vector<float> verts;
+    auto quad = [&verts](float x0, float y0, float x1, float y1) {
+        const float v[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
+        verts.insert(verts.end(), v, v + 12);
+    };
+    quad(min_x - t, min_y - t, max_x + t, min_y + t);
+    quad(min_x - t, max_y - t, max_x + t, max_y + t);
+    quad(min_x - t, min_y + t, min_x + t, max_y - t);
+    quad(max_x - t, min_y + t, max_x + t, max_y - t);
+    draw_highlight_quads(verts, 0.5f);
 }
 
 // Defined just below draw_frame with the rest of the frame plumbing; declared
@@ -3703,6 +3738,7 @@ bool draw_frame(double time, void* /*userData*/) {
     // Over the geometry and the marker overlay (it's an answer to a question
     // about the layout, so it can't be buried by it), under the ruler.
     draw_cell_highlight();
+    draw_hover_box();
     draw_selection();
     draw_measure_line();
     draw_edge_measurements();
@@ -3908,6 +3944,7 @@ void clear_layers_for_slot(int slot) {
     // back; dropping them here is what stops a *different* file inheriting
     // rectangles drawn around nothing.
     g_highlight_boxes.clear();
+    g_hover_box_on = false;
     // And the selected shape, when it came from the layout being replaced.
     if (slot < 0 || g_selection_slot == slot) {
         g_selection_points.clear();
@@ -6529,6 +6566,11 @@ val inspectAt(double x, double y, double tolerance, val ranks, unsigned limit, d
             // Ids into the snapshot's propertyLists, 0 for none.
             s.set("cellProperties", step.cell_properties);
             s.set("referenceProperties", step.reference_properties);
+            // [minX, minY, maxX, maxY] in world µm: what this step's
+            // placement covers (see PathStep::box).
+            val box = val::array();
+            for (double v : step.box) box.call<void>("push", v);
+            s.set("box", box);
             path.call<void>("push", s);
         }
         h.set("path", path);
@@ -7598,6 +7640,18 @@ void setCellHighlight(val boxes) {
     request_redraw();
 }
 
+// What a click would select at the current pick level, outlined while the
+// pointer is over it: minX, minY, maxX, maxY in world µm. Any other length,
+// or a non-finite or inverted box, takes it down.
+void setHoverBox(val box) {
+    std::vector<float> flat = convertJSArrayToNumberVector<float>(box);
+    const bool was_on = g_hover_box_on;
+    g_hover_box_on = flat.size() == 4 && std::isfinite(flat[0]) && std::isfinite(flat[1]) &&
+                     std::isfinite(flat[2]) && std::isfinite(flat[3]) && flat[0] <= flat[2] && flat[1] <= flat[3];
+    if (g_hover_box_on) std::copy(flat.begin(), flat.end(), g_hover_box);
+    if (g_hover_box_on || was_on) request_redraw();
+}
+
 void clearCellHighlight() {
     if (g_highlight_boxes.empty()) return;
     g_highlight_boxes.clear();
@@ -7911,6 +7965,7 @@ EMSCRIPTEN_BINDINGS(gdstk_renderer_module) {
     // Click to inspect, run in a Worker of its own (see inspect.hpp).
     function("inspectLoad", &inspectLoad);
     function("inspectAt", &inspectAt);
+    function("setHoverBox", &setHoverBox);
     function("inspectRestore", &inspectRestore);
     function("inspectRelease", &inspectRelease);
     function("getMarkerStats", &getMarkerStats);

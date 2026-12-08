@@ -69,6 +69,11 @@ struct PathStep {
     // and the reference's that placed it. The top step has no reference.
     uint32_t cell_properties = 0;
     uint32_t reference_properties = 0;
+    // The box this step's whole subtree covers, in world µm: min x, min y,
+    // max x, max y. For a placement, the box of that one placement (that one
+    // copy of an array); for the top step, the top cell's. What a pick at
+    // this level selects and outlines. All zero for an empty cell.
+    double box[4] = {0.0, 0.0, 0.0, 0.0};
 };
 
 struct Hit {
@@ -317,6 +322,7 @@ class Index {
     // searched, in that frame: the tolerance, or its labels' reach.
     double reach_of(const Node& node, double ltol, double scale, const Walk& walk) const;
     void label_hit(const Node& node, uint32_t i, const Xform& to_world, Walk& walk) const;
+    static void world_box(const Box& b, const Xform& to_world, double out[4]);
     void descend(Node& parent, const Placement& p, const Xform& to_world, double ox, double oy, int64_t copy,
                  int64_t copies, int64_t column, int64_t row, Walk& walk);
     bool polygon_hit(const Node& node, uint32_t i, double x, double y, double tol) const;

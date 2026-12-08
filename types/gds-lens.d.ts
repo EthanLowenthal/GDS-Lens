@@ -182,6 +182,12 @@ export interface ShapePathStep {
      * the top cell and for a cell placed once.
      */
     placement: string | null;
+    /**
+     * The box, in world µm, that this step's subtree covers: for a placement,
+     * that one placement (one copy of an array); for the top cell, the whole
+     * cell. All zero for an empty cell.
+     */
+    box: { minX: number; minY: number; maxX: number; maxY: number };
 }
 
 /**
@@ -196,8 +202,12 @@ export interface ShapePathStep {
  * and `points` is the anchor as one x, y pair.
  */
 export interface ShapeInfo {
-    /** `"polygon"` for a shape, `"label"` for a text label. */
-    kind: "polygon" | "label";
+    /**
+     * `"polygon"` for a shape, `"label"` for a text label, `"instance"` for a
+     * placement of a cell, picked with Select set to Cell or Auto, by
+     * Alt+click, or from the card's path.
+     */
+    kind: "polygon" | "label" | "instance";
     /** Which loaded layout the shape is in. */
     slot: Slot;
     layer: number;
@@ -207,7 +217,10 @@ export interface ShapeInfo {
     /** The layer's frame and fill colors, as `getLayers()` gives them. */
     color: string;
     fillColor: string;
-    /** The cell whose own geometry holds the shape. */
+    /**
+     * The cell whose own geometry holds the shape. For an instance, the
+     * placed cell; the layer fields then name the shape the click landed on.
+     */
     cell: string;
     /** From the drawn top cell down to `cell`, through the placements the point is in. */
     path: ShapePathStep[];
@@ -246,6 +259,17 @@ export interface ShapeInfo {
      */
     rotation?: number;
     magnification?: number;
+    /**
+     * For an instance: which step of `path` it is (1 is the placement in the
+     * top cell; `path` ends at it). Its box is `bbox`, given as a
+     * four-corner polygon in `points`, and `properties` are its reference's.
+     */
+    level?: number;
+    /**
+     * For an instance: the name the layout gives it (property 0 of its
+     * reference), when it has one.
+     */
+    instanceName?: string;
 }
 
 /** Options for `load()`. */

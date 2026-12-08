@@ -306,6 +306,15 @@ from a polygon's in these fields:
 | `vertexCount` | `1`, the anchor. |
 | `points` | The anchor, as one x, y pair. |
 
+With the panel's Select row on Cell or Auto, a click picks a placement of a
+cell instead, and `kind` is `"instance"`. Its `cell` is the placed cell,
+`path` ends at the placement, `level` is that step's index in `path` (1 is the
+placement in the top cell), `bbox` is the placement's box (also given as a
+four-corner polygon in `points`), and `instanceName` is the name the layout
+gives it, when it has one. The layer fields name the shape the click landed
+on, and `properties` are the reference's. Every `path` step also carries the
+`box` its placement covers.
+
 ```js
 element.addEventListener("gds-select", (event) => {
     const info = event.detail;

@@ -9,6 +9,23 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Added
+
+- Select placements, not just shapes. A new **Select** row under Mode picks
+  what a click selects: **Shape** (as before), **Cell** (the placement in the
+  top cell that holds the shape) or **Auto** (the outermost instance the
+  layout names, else the same as Cell). Instance names are read from
+  property 0 of each reference, where the common Python layout tools store
+  them. A placement is selected once however many of its shapes are under
+  the point, and the card shows its name, cell, path, box and size.
+- Alt+click selects one level up: the placement that holds the selection,
+  or the one above what a plain click there selects.
+- The card's opened path selects any placement on it.
+- With Select on Cell or Auto, the placement a click would select is
+  outlined as the pointer moves.
+- `ShapeInfo.kind` can be `"instance"`, with `level` and `instanceName`, and
+  each `ShapeInfo.path` step carries its placement's `box`.
+
 ## [1.9.0] - 2026-12-09
 
 ### Changed

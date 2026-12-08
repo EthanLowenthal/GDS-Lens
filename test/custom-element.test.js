@@ -363,10 +363,11 @@ test("an embedded viewer sizes its buffer to the element and reads the right coo
         // Deliberately neither the window's size nor its shape, and offset from
         // the origin: a window-sized buffer stretched over this box distorts the
         // layout, and viewport coordinates read as canvas ones are off by the
-        // offset.
+        // offset. Tall enough that the panel in the top right corner stays
+        // clear of the middle, where the pointer goes below.
         await page.evaluate(() => {
             const el = document.createElement("gds-lens");
-            el.style.cssText = "display:block;width:520px;height:300px;margin:120px 0 0 180px";
+            el.style.cssText = "display:block;width:520px;height:380px;margin:120px 0 0 180px";
             document.body.appendChild(el);
             window.el = el;
         });

@@ -591,6 +591,29 @@ bool Index::polygon_hit(const Node& node, uint32_t i, double x, double y, double
     return inside || best <= tol2;
 }
 
+// The box around a cell-frame box once mapped into the world: the four
+// corners' bounds, which is exact for the 90 degree placements layouts are
+// nearly always made of and a loose fit for any other angle.
+void Index::world_box(const Box& b, const Xform& to_world, double out[4]) {
+    if (!b.valid()) {
+        out[0] = out[1] = out[2] = out[3] = 0.0;
+        return;
+    }
+    Box w;
+    const double xs[2] = {b.min_x, b.max_x};
+    const double ys[2] = {b.min_y, b.max_y};
+    for (double x : xs) {
+        for (double y : ys) {
+            const Vec2 v = to_world.apply(x, y);
+            w.add(v.x, v.y);
+        }
+    }
+    out[0] = w.min_x;
+    out[1] = w.min_y;
+    out[2] = w.max_x;
+    out[3] = w.max_y;
+}
+
 void Index::descend(Node& parent, const Placement& p, const Xform& to_world, double ox, double oy, int64_t copy,
                     int64_t copies, int64_t column, int64_t row, Walk& walk) {
     if (walk.truncated) return;
@@ -604,8 +627,10 @@ void Index::descend(Node& parent, const Placement& p, const Xform& to_world, dou
     step.row = row;
     step.cell_properties = nodes_[p.child].properties;
     step.reference_properties = find_properties(placement_properties_, (size_t)(&p - placements_.data()));
+    const Xform child_to_world = compose(to_world, placement_xform(p, ox, oy));
+    world_box(nodes_[p.child].subtree, child_to_world, step.box);
     walk.path.push_back(std::move(step));
-    visit(p.child, compose(to_world, placement_xform(p, ox, oy)), walk);
+    visit(p.child, child_to_world, walk);
     walk.path.pop_back();
 }
 
@@ -878,6 +903,7 @@ QueryResult Index::query(double x, double y, double tolerance, const std::unorde
         PathStep top;
         top.cell = nodes_[root].name;
         top.cell_properties = nodes_[root].properties;
+        world_box(nodes_[root].subtree, Xform{}, top.box);
         walk.path.assign(1, top);
         visit(root, Xform{}, walk);
     }
