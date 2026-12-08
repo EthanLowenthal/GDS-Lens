@@ -28,6 +28,8 @@ export interface DisplayPrefs {
     showText: boolean;
     showPorts: boolean;
     mergeOverlaps: boolean;
+    /** Dim everything outside the selection. */
+    spotlight: boolean;
     showGrid: boolean;
 }
 
@@ -395,6 +397,12 @@ export interface ViewerSurface {
     /** The selected shape or label, or `null`. */
     getSelection(): ShapeInfo | null;
     /**
+     * Everything selected, oldest first: more than one after Shift+click
+     * adds to the selection. The last is the one `getSelection` returns.
+     * Empty when nothing is selected.
+     */
+    getSelections(): ShapeInfo[];
+    /**
      * Selects the shape under a world point (µm), as a click there in Pan mode
      * does, and resolves to it. While the Text toggle is on, a label whose
      * drawn text covers the point is picked too. `index` picks the one that
@@ -592,6 +600,7 @@ export declare class GdsLens extends HTMLElement {
     getTopCells(slot?: Slot): Promise<TopCellInfo>;
     setTopCell(name: string | null, slot?: Slot): Promise<void>;
     getSelection(): Promise<ShapeInfo | null>;
+    getSelections(): Promise<ShapeInfo[]>;
     selectAt(x: number, y: number, index?: number): Promise<ShapeInfo | null>;
     clearSelection(): Promise<void>;
 

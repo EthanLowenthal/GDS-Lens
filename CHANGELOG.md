@@ -9,6 +9,25 @@ version. Before that, `0.x` releases changed it freely.
 
 ## [Unreleased]
 
+### Added
+
+- Shift+click adds to the selection, or takes out what is already in it.
+  Every selected shape or placement is outlined, the card says how many are
+  selected, and `getSelections()` returns them all.
+- A **Spotlight** toggle in Display dims everything outside the selection.
+  It is saved with the other Display settings as `spotlight`.
+- With the hierarchy panel open, selecting a placement on the canvas opens
+  the tree to its row and outlines only that copy.
+
+### Changed
+
+- A placed copy of a repeated cell drawn under 3 pixels across is drawn as
+  one filled box in the color of its main layer, instead of its own
+  geometry. Far out, a layout full of small repeated cells shows where they
+  are rather than a few pixels of noise each, and draws faster: about twice
+  as fast at fit zoom on a test layout of 2,000 cells placed 200 times each.
+  Merge Overlaps still draws every copy's own geometry.
+
 ## [1.10.0] - 2026-12-11
 
 ### Added

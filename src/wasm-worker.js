@@ -207,6 +207,9 @@ self.onmessage = (event) => {
                hierarchy: shard.index === 0, releaseFile: true}
             : {};
         if (message.root) options.root = message.root;
+        // A test's override of when a repeated cell is drawn instanced (see
+        // gdsInstanceThreshold in viewer.js).
+        if (typeof message.instanceThreshold === "number") Module.setInstanceThreshold(message.instanceThreshold);
         console.log("[GDS worker] calling Module.parseGdsToLayers('/input.layout')",
                     shard
                         ? `shard ${shard.index} of ${shard.count}, ${shard.tags.length} tags` +

@@ -18,6 +18,14 @@ namespace shaders {
 // its context-level "generic" value instead, which init_gl sets to the
 // identity map (col0=(1,0), col1=(0,1), translate=(0,0)) so a_position passes
 // through unchanged -- no separate non-instanced shader needed.
+//
+// Small instances (see draw_small_instance_boxes in renderer.cpp): with
+// u_boxMode 1, an instanced draw drops every copy whose unit box (u_unitBox:
+// min x, min y, max x, max y in the cell's own frame) is under u_smallPx on
+// screen in both directions; with u_boxMode 2, a_position is a corner of the
+// unit square, stretched over u_unitBox, and only those small copies are
+// kept. A dropped vertex goes outside the clip volume, so its triangles are
+// clipped away. u_boxMode 0, the default, draws every vertex.
 inline const char* const kVertexShaderSrc =
     "#version 300 es\n"
     "in vec2 a_position;\n"
@@ -27,10 +35,24 @@ inline const char* const kVertexShaderSrc =
     "uniform vec2 u_resolution;\n"
     "uniform vec2 u_offset;\n"
     "uniform float u_zoom;\n"
+    "uniform int u_boxMode;\n"
+    "uniform vec4 u_unitBox;\n"
+    "uniform float u_smallPx;\n"
     "void main() {\n"
+    "    vec2 local = a_position;\n"
+    "    if (u_boxMode != 0) {\n"
+    "        vec2 size = u_unitBox.zw - u_unitBox.xy;\n"
+    "        vec2 extent = (abs(a_iCol0) * size.x + abs(a_iCol1) * size.y) * u_zoom;\n"
+    "        bool small = max(extent.x, extent.y) < u_smallPx;\n"
+    "        if (small != (u_boxMode == 2)) {\n"
+    "            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+    "            return;\n"
+    "        }\n"
+    "        if (u_boxMode == 2) local = u_unitBox.xy + a_position * size;\n"
+    "    }\n"
     "    vec2 worldPos = vec2(\n"
-    "        a_iCol0.x * a_position.x + a_iCol1.x * a_position.y + a_iTranslate.x,\n"
-    "        a_iCol0.y * a_position.x + a_iCol1.y * a_position.y + a_iTranslate.y);\n"
+    "        a_iCol0.x * local.x + a_iCol1.x * local.y + a_iTranslate.x,\n"
+    "        a_iCol0.y * local.x + a_iCol1.y * local.y + a_iTranslate.y);\n"
     "    vec2 centeredPos = worldPos - u_offset;\n"
     "    vec2 zoomedPos = centeredPos * u_zoom;\n"
     "    vec2 clipSpace = (zoomedPos / u_resolution) * 2.0;\n"

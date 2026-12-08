@@ -173,3 +173,88 @@ test("Alt+click goes up a level, and the card's path picks one", { skip: browser
         await page.mouse.move(px + 3, py);
     });
 });
+
+test("Shift+click selects several, and takes one back out", { skip: browserSkip }, async () => {
+    await withViewer(async (page) => {
+        await page.evaluate(() => document.querySelector("gds-lens").setCamera({ panX: 150, panY: 50, zoom: 2 }));
+        await setLevel(page, "Cell");
+        const shiftClick = async (x, y) => {
+            const [px, py] = await toPage(page, x, y);
+            await page.keyboard.down("Shift");
+            await page.mouse.click(px, py);
+            await page.keyboard.up("Shift");
+        };
+        const selections = () => page.evaluate(async () =>
+            (await document.querySelector("gds-lens").getSelections()).map((s) => s.pathText));
+        await shiftClick(106, 0.5);
+        await page.waitForFunction(() => document.querySelector("gds-lens").shadowRoot
+            .getElementById("inspectTitle").textContent === "mid_x");
+        await shiftClick(211, 10.5);
+        await page.waitForFunction(() => /2 selected/.test(document.querySelector("gds-lens").shadowRoot
+            .getElementById("inspectStatus").textContent));
+        assert.deepStrictEqual(await selections(), ["TOP > MID #1", "TOP > LEAF [1,1]"]);
+        // The first one again: out of the selection.
+        await shiftClick(106, 0.5);
+        await page.waitForFunction(() => !/selected/.test(document.querySelector("gds-lens").shadowRoot
+            .getElementById("inspectStatus").textContent));
+        assert.deepStrictEqual(await selections(), ["TOP > LEAF [1,1]"]);
+        // A plain click starts over.
+        await pick(page, 106, 0.5);
+        assert.deepStrictEqual(await selections(), ["TOP > MID #1"]);
+    });
+});
+
+test("Spotlight dims what is outside the selection; the hierarchy follows it", { skip: browserSkip }, async () => {
+    await withViewer(async (page) => {
+        await page.evaluate(() => {
+            const root = document.querySelector("gds-lens").shadowRoot;
+            [...root.querySelectorAll(".fill-row button")].find((b) => b.textContent === "Solid").click();
+        });
+        // The pixel at a world point, read the way fill-patterns.test.js does.
+        const pixel = (x, y) => page.evaluate(async ([wx, wy]) => {
+            const element = document.querySelector("gds-lens");
+            const canvas = element.shadowRoot.getElementById("glCanvas");
+            const gl = canvas.getContext("webgl2");
+            const camera = { panX: 150, panY: 50, zoom: 2 };
+            let out = null;
+            for (let i = 0; i < 3; i++) {
+                await element.setCamera(camera);
+                out = await new Promise((resolve) => requestAnimationFrame(() => {
+                    const px = new Uint8Array(4);
+                    const sx = Math.round(canvas.width / 2 + (wx - camera.panX) * camera.zoom);
+                    const sy = Math.round(canvas.height / 2 + (wy - camera.panY) * camera.zoom);
+                    gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                    resolve(Array.from(px));
+                }));
+            }
+            return out;
+        }, [x, y]);
+        const background = await pixel(250, 80);
+        const distance = (a, b) => a.slice(0, 3).reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0);
+        // The top cell's own box, and the selected placement's shape.
+        const outsideBefore = await pixel(302, 2);
+        const insideBefore = await pixel(106, 0.5);
+
+        await setLevel(page, "Cell");
+        await page.evaluate(() => {
+            const root = document.querySelector("gds-lens").shadowRoot;
+            [...root.querySelectorAll(".lil-controller")]
+                .find((r) => r.querySelector(".lil-name")?.textContent === "Spotlight")
+                .querySelector("input").click();
+        });
+        await pick(page, 106, 0.5);
+        const outsideAfter = await pixel(302, 2);
+        const insideAfter = await pixel(106, 0.5);
+        assert.ok(distance(outsideAfter, background) < distance(outsideBefore, background) / 2,
+            `outside: ${outsideBefore} -> ${outsideAfter}, background ${background}`);
+        assert.deepStrictEqual(insideAfter, insideBefore, "the selection itself was dimmed");
+
+        // With the panel open, selecting a placement opens the tree to it.
+        await page.evaluate(() => document.querySelector("gds-lens").shadowRoot
+            .getElementById("hierarchyShowBtn").click());
+        await pick(page, 211, 10.5);
+        const row = await page.evaluate(() => document.querySelector("gds-lens").shadowRoot
+            .querySelector("#hierarchyTree .hier-selected .hier-name")?.textContent ?? null);
+        assert.strictEqual(row, "LEAF");
+    });
+});

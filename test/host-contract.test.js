@@ -119,7 +119,7 @@ test("stored Display toggles are applied, and only the user's changes saved", op
             window.__calls.filter((c) => c.name === "saveDisplay").map((c) => c.args));
         assert.deepEqual(saved, [{
             showInfill: true, solidFill: true, showText: false, showPorts: true, mergeOverlaps: false,
-            showGrid: false
+            spotlight: false, showGrid: false
         }]);
     }, `?display=${encodeURIComponent(JSON.stringify(stored))}`);
 });

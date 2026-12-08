@@ -133,9 +133,43 @@ struct InstancedBatch {
     // so clear_layers() doesn't need to track ownership per copy.
     GLuint instance_vbo = 0;
     GLsizei instance_count = 0;
+    // The whole group's unit shape's box in its own frame (min x, min y,
+    // max x, max y), over every layer it touches: what decides when a copy is
+    // small enough to be drawn as a box instead (see SmallInstanceGroup).
+    float unit_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // The smallest and largest copy's size in world µm (the larger of its
+    // width and height): with the zoom, says whether every copy, none or
+    // some are under kSmallInstancePx, so the draw can skip the geometry or
+    // the boxes outright rather than test every vertex.
+    // Both unbounded until measured, which draws every copy as itself.
+    float extent_min = HUGE_VALF;
+    float extent_max = HUGE_VALF;
 };
 
 constexpr GLsizei kInstanceStrideFloats = 6;  // col0.xy, col1.xy, translate.xy
+
+// A placed copy of a repeated (instanced) cell drawn smaller than this, in
+// CSS pixels, in both directions is drawn as one filled box in a color of
+// the cell's instead of its own geometry: at that size the geometry is a few
+// pixels of noise that still costs its full triangle count, and an empty
+// spot would hide that something is there at all.
+constexpr float kSmallInstancePx = 3.0f;
+
+// One instance group as the small-copy boxes draw it: a VAO pairing the
+// shared unit square with the group's per-instance affines, the unit shape's
+// box, its world box for culling, and the layers it touches, most vertices
+// first. A box takes the color of the first of those layers that is shown,
+// so hiding the main layer moves the boxes to the next one rather than
+// losing them.
+struct SmallInstanceGroup {
+    GLuint vao = 0;
+    GLsizei instance_count = 0;
+    int slot = 0;
+    float unit_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float world_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float extent_min = 0.0f;
+    std::vector<uint64_t> tags;
+};
 
 // One pair of VBOs per layer (fill triangles + outline points) holding all
 // of that layer's non-instanced polygons back-to-back, plus per-polygon
@@ -717,6 +751,19 @@ int g_selection_slot = -1;
 float g_hover_box[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 bool g_hover_box_on = false;
 
+// The rest of a multi-selection (Shift+click), outlined like the main one:
+// each polygon's world-space x/y pairs back to back in
+// g_extra_selection_points, its pair count in g_extra_selection_counts.
+std::vector<float> g_extra_selection_points;
+std::vector<int> g_extra_selection_counts;
+
+// Spotlight: boxes in world µm (minX, minY, maxX, maxY each), and
+// everything outside all of them is dimmed toward the background (see
+// draw_spotlight). Empty when it is off or nothing is selected.
+std::vector<float> g_spotlight_boxes;
+constexpr size_t kMaxSpotlightBoxes = 64;
+constexpr float kSpotlightDim = 0.7f;
+
 // When the selection is a text label rather than a shape: g_selection_points
 // then holds its anchor alone, and this is the box its text is drawn in, as
 // pixel offsets from the anchor (see stroke_font::text_box_px). The outline
@@ -780,6 +827,12 @@ bool g_show_infill = false;
 // With the fill on: a flat translucent fill instead of each layer's pattern
 // (the Display panel's Fill: Solid). See setSolidFill.
 bool g_solid_fill = false;
+std::vector<SmallInstanceGroup> g_small_groups;
+// Two triangles over the unit square, shared by every group's VAO.
+GLuint g_unit_quad_vbo = 0;
+GLint g_loc_box_mode = -1;
+GLint g_loc_unit_box = -1;
+GLint g_loc_small_px = -1;
 // Solid mode draws the fill color a quarter more opaque than its stored
 // alpha (0.4 -> 0.5 for an auto color): at the stored alpha a flat fill
 // reads washed out over the light background. Hatch keeps the stored alpha,
@@ -1093,6 +1146,9 @@ bool init_gl() {
     g_loc_color = glGetUniformLocation(g_program, "u_color");
     g_loc_offset = glGetUniformLocation(g_program, "u_offset");
     g_loc_zoom = glGetUniformLocation(g_program, "u_zoom");
+    g_loc_box_mode = glGetUniformLocation(g_program, "u_boxMode");
+    g_loc_unit_box = glGetUniformLocation(g_program, "u_unitBox");
+    g_loc_small_px = glGetUniformLocation(g_program, "u_smallPx");
     g_loc_use_pattern = glGetUniformLocation(g_program, "u_usePattern");
     g_loc_pattern_layer = glGetUniformLocation(g_program, "u_patternLayer");
     g_loc_pattern_size = glGetUniformLocation(g_program, "u_patternSize");
@@ -3366,6 +3422,95 @@ void draw_selection() {
     draw_highlight_quads(verts);
 }
 
+// The extra selections: each polygon's edges dashed, or its grown box when
+// it is smaller than kHighlightMinPx, as draw_selection does the main one.
+void draw_extra_selections() {
+    if (g_extra_selection_counts.empty()) return;
+    const HighlightPen pen = highlight_pen();
+    std::vector<float> verts;
+    size_t first = 0;
+    for (int count : g_extra_selection_counts) {
+        const size_t n = (size_t)count;
+        const float* p = g_extra_selection_points.data() + 2 * first;
+        first += n;
+        if (n < 2 || verts.size() >= kMaxHighlightVerts) continue;
+        float min_x = HUGE_VALF, min_y = HUGE_VALF, max_x = -HUGE_VALF, max_y = -HUGE_VALF;
+        for (size_t k = 0; k < n; k++) {
+            min_x = std::min(min_x, p[2 * k]);
+            max_x = std::max(max_x, p[2 * k]);
+            min_y = std::min(min_y, p[2 * k + 1]);
+            max_y = std::max(max_y, p[2 * k + 1]);
+        }
+        if (max_x - min_x < pen.min_world && max_y - min_y < pen.min_world) {
+            append_dashed_box(verts, pen, min_x, min_y, max_x, max_y);
+            continue;
+        }
+        if (!bbox_intersects_view(min_x, max_x, min_y, max_y, pen.view)) continue;
+        for (size_t k = 0; k < n; k++) {
+            const size_t m = k + 1 == n ? 0 : k + 1;
+            append_dashed_edge(verts, pen, p[2 * k], p[2 * k + 1], p[2 * m], p[2 * m + 1]);
+        }
+    }
+    draw_highlight_quads(verts);
+}
+
+// Dims everything outside the spotlight boxes: the view is cut along every
+// box edge into a grid, and each grid cell that no box covers is drawn over
+// in the background color. With at most kMaxSpotlightBoxes boxes that is a
+// small grid, and it needs no stencil buffer.
+void draw_spotlight() {
+    if (g_spotlight_boxes.empty()) return;
+    const HighlightPen pen = highlight_pen();
+    const ViewRect& v = pen.view;
+    std::vector<float> xs = {v.min_x, v.max_x}, ys = {v.min_y, v.max_y};
+    const size_t boxes = std::min(g_spotlight_boxes.size() / 4, kMaxSpotlightBoxes);
+    for (size_t i = 0; i < boxes; i++) {
+        const float* b = &g_spotlight_boxes[4 * i];
+        xs.push_back(std::clamp(b[0], v.min_x, v.max_x));
+        xs.push_back(std::clamp(b[2], v.min_x, v.max_x));
+        ys.push_back(std::clamp(b[1], v.min_y, v.max_y));
+        ys.push_back(std::clamp(b[3], v.min_y, v.max_y));
+    }
+    std::sort(xs.begin(), xs.end());
+    xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    std::vector<float> verts;
+    for (size_t j = 0; j + 1 < ys.size(); j++) {
+        const float cy = (ys[j] + ys[j + 1]) * 0.5f;
+        // Runs of uncovered cells along the row, one quad each.
+        size_t run = SIZE_MAX;
+        for (size_t i = 0; i + 1 <= xs.size(); i++) {
+            bool covered = true;
+            if (i + 1 < xs.size()) {
+                const float cx = (xs[i] + xs[i + 1]) * 0.5f;
+                covered = false;
+                for (size_t k = 0; k < boxes && !covered; k++) {
+                    const float* b = &g_spotlight_boxes[4 * k];
+                    covered = cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3];
+                }
+            }
+            if (!covered && run == SIZE_MAX) run = i;
+            if (covered && run != SIZE_MAX) {
+                const float x0 = xs[run], x1 = xs[i], y0 = ys[j], y1 = ys[j + 1];
+                const float q[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
+                verts.insert(verts.end(), q, q + 12);
+                run = SIZE_MAX;
+            }
+        }
+    }
+    if (verts.empty()) return;
+    if (!g_highlight_vbo) glGenBuffers(1, &g_highlight_vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, g_highlight_vbo);
+    buffer_data_tracked(GL_ARRAY_BUFFER, g_highlight_vbo, (GLsizeiptr)(verts.size() * sizeof(float)),
+                        verts.data(), GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(g_loc_position);
+    glVertexAttribPointer(g_loc_position, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glUniform4f(g_loc_color, g_bg_color[0], g_bg_color[1], g_bg_color[2], kSpotlightDim);
+    glUniform1f(g_loc_use_pattern, 0.0f);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 2));
+}
+
 // The hover box: a thin solid outline, at half the highlight's opacity, of
 // what a click would select at the current pick level. Grown like a dashed
 // box when it is smaller than kHighlightMinPx on screen.
@@ -3454,8 +3599,64 @@ void draw_goto_flash(double now_ms) {
 // offscreen cache the reprojection path reads (see the g_cache_* declarations)
 // -- which differ only in the resolution uniform and the bound framebuffer,
 // both of which the caller sets.
+// The copies of repeated cells the layer draws dropped for being under
+// kSmallInstancePx (see kVertexShaderSrc), each drawn as one filled box in
+// its group's first shown layer's color. After every layer, so a box is not
+// buried under a large shape it sits in. Merge Overlaps draws every copy's
+// own geometry instead, since its mask is built per layer.
+// Sets up an instanced batch's draw for its small copies: false when every
+// copy is small, so the batch's geometry is skipped (the boxes stand in for
+// all of it); otherwise u_boxMode 1 when some are, so the vertex shader
+// drops those, or 0 when none are.
+bool set_small_instance_mode(const InstancedBatch& batch) {
+    if (batch.extent_max * g_zoom < kSmallInstancePx) return false;
+    if (batch.extent_min * g_zoom >= kSmallInstancePx) {
+        glUniform1i(g_loc_box_mode, 0);
+        return true;
+    }
+    glUniform1i(g_loc_box_mode, 1);
+    glUniform4fv(g_loc_unit_box, 1, batch.unit_box);
+    return true;
+}
+
+void draw_small_instance_boxes(const ViewRect& view, uint64_t* out_draw_calls) {
+    if (g_small_groups.empty()) return;
+    std::unordered_map<uint64_t, const LayerBuffer*> shown;
+    for (const LayerBuffer& layer : g_layers) {
+        if (!layer.visible || g_slot_alpha[layer.source] <= 0.0f) continue;
+        shown[((uint64_t)layer.source << 48) ^ layer.tag()] = &layer;
+    }
+    glUniform1i(g_loc_box_mode, 2);
+    glUniform1f(g_loc_use_pattern, 0.0f);
+    for (const SmallInstanceGroup& group : g_small_groups) {
+        if (!bbox_intersects_view(group.world_box[0], group.world_box[2], group.world_box[1], group.world_box[3],
+                                  view)) {
+            continue;
+        }
+        const LayerBuffer* layer = nullptr;
+        for (uint64_t tag : group.tags) {
+            auto it = shown.find(((uint64_t)group.slot << 48) ^ tag);
+            if (it != shown.end()) {
+                layer = it->second;
+                break;
+            }
+        }
+        if (!layer) continue;
+        if (group.extent_min * g_zoom >= kSmallInstancePx) continue;  // no copy is small
+        std::array<float, 4> color = slot_color(*layer, layer->frame_color);
+        color[3] *= 0.75f;
+        glUniform4fv(g_loc_color, 1, color.data());
+        glUniform4fv(g_loc_unit_box, 1, group.unit_box);
+        glBindVertexArray(group.vao);
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, group.instance_count);
+        (*out_draw_calls)++;
+    }
+    glUniform1i(g_loc_box_mode, 0);
+}
+
 void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_drawn,
                  uint64_t* out_draw_calls) {
+    glUniform1f(g_loc_small_px, kSmallInstancePx);
     // No per-polygon or per-tile culling: every on-screen layer draws in
     // exactly one glDrawArrays (fill) + one glDrawElements (outline) call,
     // full stop. An earlier version tried to fall back to a per-polygon
@@ -3523,10 +3724,12 @@ void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_d
             }
             for (const InstancedBatch& batch : layer.instanced_batches) {
                 if (!batch.fill_vao) continue;
+                if (!set_small_instance_mode(batch)) continue;
                 glBindVertexArray(batch.fill_vao);
                 glDrawElementsInstanced(GL_TRIANGLES, batch.fill_index_count, GL_UNSIGNED_INT, 0, batch.instance_count);
                 (*out_draw_calls)++;
             }
+            glUniform1i(g_loc_box_mode, 0);
         }
 
         glUniform4fv(g_loc_color, 1, frame_color.data());
@@ -3543,12 +3746,15 @@ void draw_layers(const ViewRect& view, uint64_t* out_polygons, int* out_layers_d
         }
         for (const InstancedBatch& batch : layer.instanced_batches) {
             if (!batch.outline_vao || !batch.outline_index_count) continue;
+            if (!set_small_instance_mode(batch)) continue;
             glBindVertexArray(batch.outline_vao);
             glDrawElementsInstanced(GL_LINES, batch.outline_index_count, GL_UNSIGNED_INT, 0,
                                     batch.instance_count);
             (*out_draw_calls)++;
         }
+        glUniform1i(g_loc_box_mode, 0);
     }
+    if (!g_merge_mode) draw_small_instance_boxes(view, out_draw_calls);
 }
 
 
@@ -3737,8 +3943,11 @@ bool draw_frame(double time, void* /*userData*/) {
     draw_markers();
     // Over the geometry and the marker overlay (it's an answer to a question
     // about the layout, so it can't be buried by it), under the ruler.
+    // Under every outline, so the boxes around what is lit stay sharp.
+    draw_spotlight();
     draw_cell_highlight();
     draw_hover_box();
+    draw_extra_selections();
     draw_selection();
     draw_measure_line();
     draw_edge_measurements();
@@ -3899,6 +4108,14 @@ void resize_canvas() {
 // them, exactly as any load did when there was only one slot.
 void clear_layers_for_slot(int slot) {
     invalidate_frame_cache();
+    // The instance buffers these VAOs read are the batches', freed below.
+    g_small_groups.erase(std::remove_if(g_small_groups.begin(), g_small_groups.end(),
+                                        [slot](SmallInstanceGroup& group) {
+                                            if (slot >= 0 && group.slot != slot) return false;
+                                            if (group.vao) glDeleteVertexArrays(1, &group.vao);
+                                            return true;
+                                        }),
+                         g_small_groups.end());
     for (LayerBuffer& layer : g_layers) {
         if (slot >= 0 && layer.source != slot) continue;
         if (layer.outline_vbo) delete_buffer_tracked(&layer.outline_vbo);
@@ -3945,6 +4162,9 @@ void clear_layers_for_slot(int slot) {
     // rectangles drawn around nothing.
     g_highlight_boxes.clear();
     g_hover_box_on = false;
+    g_extra_selection_points.clear();
+    g_extra_selection_counts.clear();
+    g_spotlight_boxes.clear();
     // And the selected shape, when it came from the layout being replaced.
     if (slot < 0 || g_selection_slot == slot) {
         g_selection_points.clear();
@@ -6711,6 +6931,12 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
 
         val group_layers = group["layers"];
         unsigned group_layer_count = group_layers["length"].as<unsigned>();
+        // The batches this group adds, to be given its unit box once every
+        // layer's part of it has been measured, and each layer's vertex
+        // count, to pick the boxes' color by.
+        std::vector<std::pair<size_t, size_t>> group_batches;
+        std::vector<std::pair<GLsizei, uint64_t>> group_tags;
+        float unit_box[4] = {HUGE_VALF, HUGE_VALF, -HUGE_VALF, -HUGE_VALF};
         for (unsigned li = 0; li < group_layer_count; li++) {
             val entry = group_layers[li];
             uint32_t layer_number = entry["layer"].as<uint32_t>();
@@ -6745,6 +6971,15 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
             batch.fill_vao = g.fill_ebo ? make_vao(g.outline_vbo, g.fill_ebo, instance_vbo) : 0;
             batch.outline_vao = make_vao(g.outline_vbo, g.outline_ebo, instance_vbo);
             layer_buffer->instanced_batches.push_back(batch);
+            group_batches.emplace_back((size_t)(layer_buffer - g_layers.data()),
+                                       layer_buffer->instanced_batches.size() - 1);
+            if (g.polygon_count > 0 && g.min_x <= g.max_x) {
+                unit_box[0] = std::min(unit_box[0], g.min_x);
+                unit_box[1] = std::min(unit_box[1], g.min_y);
+                unit_box[2] = std::max(unit_box[2], g.max_x);
+                unit_box[3] = std::max(unit_box[3], g.max_y);
+                group_tags.emplace_back(g.outline_vertex_count, tag);
+            }
 
             uint64_t logical_count = (uint64_t)g.polygon_count * (uint64_t)instance_count;
             layer_buffer->polygon_count += (uint32_t)logical_count;
@@ -6757,6 +6992,43 @@ void uploadLayers(val layers_data, val instance_groups_data, val bbox_data, int 
                 layer_buffer->max_y = std::max(layer_buffer->max_y, gb_max_y);
             }
         }
+        if (group_tags.empty() || !have_group_bbox) continue;
+        const float unit_w = unit_box[2] - unit_box[0], unit_h = unit_box[3] - unit_box[1];
+        float extent_min = HUGE_VALF, extent_max = 0.0f;
+        for (GLsizei i = 0; i < instance_count; i++) {
+            const float* m = &instances[(size_t)i * kInstanceStrideFloats];
+            const float ex = std::fabs(m[0]) * unit_w + std::fabs(m[2]) * unit_h;
+            const float ey = std::fabs(m[1]) * unit_w + std::fabs(m[3]) * unit_h;
+            const float e = std::max(ex, ey);
+            extent_min = std::min(extent_min, e);
+            extent_max = std::max(extent_max, e);
+        }
+        for (const auto& [layer_index, batch_index] : group_batches) {
+            InstancedBatch& batch = g_layers[layer_index].instanced_batches[batch_index];
+            std::copy(unit_box, unit_box + 4, batch.unit_box);
+            batch.extent_min = extent_min;
+            batch.extent_max = extent_max;
+        }
+        if (!g_unit_quad_vbo) {
+            const float quad[12] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
+            glGenBuffers(1, &g_unit_quad_vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, g_unit_quad_vbo);
+            buffer_data_tracked(GL_ARRAY_BUFFER, g_unit_quad_vbo, (GLsizeiptr)sizeof(quad), quad, GL_STATIC_DRAW);
+        }
+        std::stable_sort(group_tags.begin(), group_tags.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        SmallInstanceGroup small;
+        small.vao = make_vao(g_unit_quad_vbo, 0, instance_vbo);
+        small.instance_count = instance_count;
+        small.slot = slot;
+        small.extent_min = extent_min;
+        std::copy(unit_box, unit_box + 4, small.unit_box);
+        small.world_box[0] = gb_min_x;
+        small.world_box[1] = gb_min_y;
+        small.world_box[2] = gb_max_x;
+        small.world_box[3] = gb_max_y;
+        for (const auto& entry : group_tags) small.tags.push_back(entry.second);
+        g_small_groups.push_back(std::move(small));
     }
 
     double min_x = bbox_data["minX"].as<double>();
@@ -7640,6 +7912,43 @@ void setCellHighlight(val boxes) {
     request_redraw();
 }
 
+// The rest of a multi-selection: `points` every polygon's world x/y pairs
+// back to back, `counts` how many pairs each has. Empty arrays clear it.
+void setExtraSelections(val points, val counts) {
+    std::vector<float> flat = convertJSArrayToNumberVector<float>(points);
+    std::vector<int> sizes = convertJSArrayToNumberVector<int>(counts);
+    g_extra_selection_points.clear();
+    g_extra_selection_counts.clear();
+    size_t at = 0;
+    for (int n : sizes) {
+        if (n <= 0 || at + 2 * (size_t)n > flat.size()) break;
+        bool finite = true;
+        for (size_t k = at; k < at + 2 * (size_t)n; k++) finite = finite && std::isfinite(flat[k]);
+        if (finite) {
+            g_extra_selection_points.insert(g_extra_selection_points.end(), flat.begin() + at,
+                                            flat.begin() + at + 2 * n);
+            g_extra_selection_counts.push_back(n);
+        }
+        at += 2 * (size_t)n;
+    }
+    request_redraw();
+}
+
+// The spotlight's boxes, minX, minY, maxX, maxY each in world µm; an empty
+// array turns it off. Non-finite and inverted boxes are dropped.
+void setSpotlight(val boxes) {
+    std::vector<float> flat = convertJSArrayToNumberVector<float>(boxes);
+    const bool was_on = !g_spotlight_boxes.empty();
+    g_spotlight_boxes.clear();
+    for (size_t i = 0; i + 3 < flat.size(); i += 4) {
+        const float* b = &flat[i];
+        if (!std::isfinite(b[0]) || !std::isfinite(b[1]) || !std::isfinite(b[2]) || !std::isfinite(b[3])) continue;
+        if (b[0] > b[2] || b[1] > b[3]) continue;
+        g_spotlight_boxes.insert(g_spotlight_boxes.end(), b, b + 4);
+    }
+    if (was_on || !g_spotlight_boxes.empty()) request_redraw();
+}
+
 // What a click would select at the current pick level, outlined while the
 // pointer is over it: minX, minY, maxX, maxY in world µm. Any other length,
 // or a non-finite or inverted box, takes it down.
@@ -7906,6 +8215,8 @@ void destroyRenderer() {
     g_cache_fbo = 0;
     g_cache_tex = 0;
     g_pattern_tex = 0;
+    g_unit_quad_vbo = 0;
+    g_small_groups.clear();
     if (g_ctx > 0) {
         emscripten_webgl_destroy_context(g_ctx);
         g_ctx = 0;
@@ -7966,6 +8277,8 @@ EMSCRIPTEN_BINDINGS(gdstk_renderer_module) {
     function("inspectLoad", &inspectLoad);
     function("inspectAt", &inspectAt);
     function("setHoverBox", &setHoverBox);
+    function("setExtraSelections", &setExtraSelections);
+    function("setSpotlight", &setSpotlight);
     function("inspectRestore", &inspectRestore);
     function("inspectRelease", &inspectRelease);
     function("getMarkerStats", &getMarkerStats);
